@@ -37,11 +37,11 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses `MCPC_IMAGE` (defaulting to the published `0.1.0`
-image) and contains only the `mcpc-terra` service. The repository package is
-private, so `docker login ghcr.io` requires a GitHub token with package read access. It maps
-`${MCPC_PORT:-8080}` to the container's plain HTTP port 8080 and persists the
-SQLite database in the `mcpc-data` volume. MCPC does not install or manage
+The GHCR Compose file uses the fixed published `0.1.0` image and only requires
+`MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
+so `docker login ghcr.io` requires a GitHub token with package read access. It maps
+port `8080` to the container's plain HTTP port 8080 and persists the SQLite
+database in the `mcpc-data` volume. MCPC does not install or manage
 Caddy, Nginx, Traefik, certificates, DNS, or HTTPS. Configure your own public
 domain and reverse proxy; it must forward ordinary HTTP, Streamable HTTP
 streaming responses, and WebSocket `Upgrade` connections to terra unchanged.

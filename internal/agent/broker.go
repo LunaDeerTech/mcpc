@@ -1,0 +1,380 @@
+package agent
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
+	"github.com/LunaDeerTech/mcpc/internal/store"
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+)
+
+var (
+	ErrOffline      = errors.New("luna is offline")
+	ErrUnknown      = errors.New("request outcome is unknown")
+	ErrUnauthorized = errors.New("luna authentication failed")
+)
+
+type Broker struct {
+	store  *store.Store
+	mu     sync.RWMutex
+	conns  map[string]*Connection
+	nonces map[string]challenge
+	status map[string]protocol.Hello
+}
+
+type challenge struct {
+	LunaID    string
+	ExpiresAt time.Time
+}
+
+type Connection struct {
+	lunaID        string
+	conn          *websocket.Conn
+	hello         protocol.Hello
+	writeMu       sync.Mutex
+	mu            sync.Mutex
+	pending       map[string]chan protocol.Envelope
+	done          chan struct{}
+	closeOnce     sync.Once
+	lastHeartbeat time.Time
+}
+
+func NewBroker(s *store.Store) *Broker {
+	return &Broker{store: s, conns: make(map[string]*Connection), nonces: make(map[string]challenge), status: make(map[string]protocol.Hello)}
+}
+
+func (b *Broker) IssueChallenge(lunaID string) (string, time.Time, error) {
+	l, err := b.store.GetLuna(lunaID)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if l.Revoked || l.PublicKey == "" {
+		return "", time.Time{}, ErrUnauthorized
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", time.Time{}, err
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(buf)
+	expires := time.Now().UTC().Add(2 * time.Minute)
+	b.mu.Lock()
+	for pendingNonce, pending := range b.nonces {
+		if !pending.ExpiresAt.After(time.Now().UTC()) {
+			delete(b.nonces, pendingNonce)
+		}
+	}
+	b.nonces[nonce] = challenge{LunaID: lunaID, ExpiresAt: expires}
+	b.mu.Unlock()
+	return nonce, expires, nil
+}
+
+func (b *Broker) VerifyChallenge(lunaID, nonce, signature, timestamp string) error {
+	b.mu.Lock()
+	c, ok := b.nonces[nonce]
+	b.mu.Unlock()
+	if !ok || c.LunaID != lunaID || !c.ExpiresAt.After(time.Now().UTC()) {
+		return ErrUnauthorized
+	}
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || absDuration(time.Since(time.Unix(ts, 0))) > 2*time.Minute {
+		return ErrUnauthorized
+	}
+	l, err := b.store.GetLuna(lunaID)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	publicKey, err := base64.RawURLEncoding.DecodeString(l.PublicKey)
+	if err != nil || len(publicKey) != ed25519.PublicKeySize {
+		return ErrUnauthorized
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return ErrUnauthorized
+	}
+	message := []byte(nonce + "|" + timestamp + "|" + lunaID)
+	if !ed25519.Verify(ed25519.PublicKey(publicKey), message, sig) {
+		return ErrUnauthorized
+	}
+	// Consume only after the signature has been verified. The final locked
+	// check makes two concurrent valid handshakes race safely: exactly one can
+	// remove the nonce and the other is rejected as a replay.
+	b.mu.Lock()
+	current, stillPending := b.nonces[nonce]
+	if !stillPending || current != c || !current.ExpiresAt.After(time.Now().UTC()) {
+		b.mu.Unlock()
+		return ErrUnauthorized
+	}
+	delete(b.nonces, nonce)
+	b.mu.Unlock()
+	return nil
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID string) error {
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return err
+	}
+	c.SetReadLimit(8 << 20)
+	conn := &Connection{lunaID: lunaID, conn: c, pending: make(map[string]chan protocol.Envelope), done: make(chan struct{}), lastHeartbeat: time.Now().UTC()}
+	if err := conn.expectHello(r.Context(), lunaID); err != nil {
+		_ = c.Close(websocket.StatusPolicyViolation, "hello required")
+		return err
+	}
+	if luna, err := b.store.GetLuna(lunaID); err != nil || luna.Revoked {
+		_ = c.Close(websocket.StatusPolicyViolation, "luna revoked")
+		return ErrUnauthorized
+	}
+	b.mu.Lock()
+	if old := b.conns[lunaID]; old != nil {
+		old.close(websocket.StatusPolicyViolation, "replaced by newer connection")
+	}
+	b.conns[lunaID] = conn
+	b.status[lunaID] = conn.hello
+	b.mu.Unlock()
+	_ = b.store.TouchLuna(lunaID)
+	go b.readLoop(conn)
+	go b.heartbeatMonitor(conn)
+	return nil
+}
+
+func (b *Broker) heartbeatMonitor(c *Connection) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			c.mu.Lock()
+			last := c.lastHeartbeat
+			c.mu.Unlock()
+			if time.Since(last) > 45*time.Second {
+				c.close(websocket.StatusPolicyViolation, "heartbeat timeout")
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func (c *Connection) expectHello(ctx context.Context, lunaID string) error {
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, data, err := c.conn.Read(readCtx)
+	if err != nil {
+		return err
+	}
+	var env protocol.Envelope
+	if err := json.Unmarshal(data, &env); err != nil || env.Version != protocol.Version || env.Type != protocol.TypeHello {
+		return errors.New("invalid hello")
+	}
+	var hello protocol.Hello
+	if err := json.Unmarshal(env.Payload, &hello); err != nil || hello.LunaID != lunaID {
+		return errors.New("hello luna mismatch")
+	}
+	c.hello = hello
+	return nil
+}
+
+func (b *Broker) readLoop(c *Connection) {
+	defer func() {
+		c.close(websocket.StatusNormalClosure, "connection closed")
+		b.mu.Lock()
+		if b.conns[c.lunaID] == c {
+			delete(b.conns, c.lunaID)
+			delete(b.status, c.lunaID)
+		}
+		b.mu.Unlock()
+	}()
+	for {
+		_, data, err := c.conn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var env protocol.Envelope
+		if json.Unmarshal(data, &env) != nil || env.Version != protocol.Version {
+			continue
+		}
+		switch env.Type {
+		case protocol.TypeHeartbeat:
+			c.mu.Lock()
+			c.lastHeartbeat = time.Now().UTC()
+			c.mu.Unlock()
+			_ = b.store.TouchLuna(c.lunaID)
+		case protocol.TypeResponse:
+			c.mu.Lock()
+			ch := c.pending[env.RequestID]
+			if ch != nil {
+				delete(c.pending, env.RequestID)
+			}
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- env
+				close(ch)
+			}
+		case protocol.TypeProcessSnapshot:
+			var processes []protocol.ProcessInfo
+			if json.Unmarshal(env.Payload, &processes) == nil {
+				c.mu.Lock()
+				c.hello.Processes = processes
+				c.mu.Unlock()
+				b.mu.Lock()
+				b.status[c.lunaID] = c.hello
+				b.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (c *Connection) send(ctx context.Context, env protocol.Envelope) error {
+	data, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (c *Connection) close(status websocket.StatusCode, reason string) {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		_ = c.conn.Close(status, reason)
+		c.mu.Lock()
+		for id, ch := range c.pending {
+			delete(c.pending, id)
+			close(ch)
+		}
+		c.mu.Unlock()
+	})
+}
+
+func (b *Broker) Dispatch(ctx context.Context, lunaID, operation string, request protocol.Request) (protocol.Response, error) {
+	if luna, err := b.store.GetLuna(lunaID); err != nil || luna.Revoked {
+		return protocol.Response{}, ErrOffline
+	}
+	b.mu.RLock()
+	c := b.conns[lunaID]
+	b.mu.RUnlock()
+	if c == nil {
+		return protocol.Response{}, ErrOffline
+	}
+	id := uuid.NewString()
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return protocol.Response{}, err
+	}
+	ch := make(chan protocol.Envelope, 1)
+	c.mu.Lock()
+	c.pending[id] = ch
+	c.mu.Unlock()
+	env := protocol.Envelope{Version: protocol.Version, Type: protocol.TypeRequest, RequestID: id, Operation: operation, Deadline: deadlineFromContext(ctx), Payload: payload}
+	if err := c.send(ctx, env); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return protocol.Response{}, ErrUnknown
+	}
+	select {
+	case response, ok := <-ch:
+		if !ok {
+			return protocol.Response{}, ErrUnknown
+		}
+		var out protocol.Response
+		if err := json.Unmarshal(response.Payload, &out); err != nil {
+			return protocol.Response{}, fmt.Errorf("invalid luna response: %w", err)
+		}
+		return out, nil
+	case <-ctx.Done():
+		_ = c.send(context.Background(), protocol.Envelope{Version: protocol.Version, Type: protocol.TypeCancel, RequestID: id})
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		// The request may already have reached Luna. Once dispatched, a
+		// disconnected or cancelled call cannot be safely replayed or reported
+		// as definitely not executed.
+		return protocol.Response{}, ErrUnknown
+	case <-c.done:
+		return protocol.Response{}, ErrUnknown
+	}
+}
+
+func deadlineFromContext(ctx context.Context) time.Time {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline
+	}
+	return time.Now().UTC().Add(60 * time.Second)
+}
+
+func (b *Broker) Online(lunaID string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.conns[lunaID] != nil
+}
+
+func (b *Broker) Status(lunaID string) (protocol.Hello, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	h, ok := b.status[lunaID]
+	return h, ok
+}
+
+func (b *Broker) Disconnect(lunaID string) {
+	b.mu.Lock()
+	c := b.conns[lunaID]
+	delete(b.conns, lunaID)
+	delete(b.status, lunaID)
+	b.mu.Unlock()
+	if c != nil {
+		c.close(websocket.StatusPolicyViolation, "revoked")
+	}
+}
+
+// Close disconnects every active Luna connection before the backing database
+// is closed during terra shutdown.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	connections := make([]*Connection, 0, len(b.conns))
+	for lunaID, c := range b.conns {
+		delete(b.conns, lunaID)
+		connections = append(connections, c)
+	}
+	b.mu.Unlock()
+	for _, c := range connections {
+		c.close(websocket.StatusNormalClosure, "terra stopping")
+	}
+}
+
+func (b *Broker) SignMessage(private ed25519.PrivateKey, nonce, timestamp, lunaID string) string {
+	sig := ed25519.Sign(private, []byte(nonce+"|"+timestamp+"|"+lunaID))
+	return base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func (b *Broker) PublicKeyFingerprint(lunaID string) string {
+	l, err := b.store.GetLuna(lunaID)
+	if err != nil || l.PublicKey == "" {
+		return ""
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(l.PublicKey)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(decoded)
+}

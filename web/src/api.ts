@@ -1,0 +1,172 @@
+import { ref } from "vue";
+export const connection = ref<"online" | "offline" | "checking">("checking");
+import type {
+  DirectoryResult,
+  EnrollmentResult,
+  Luna,
+  Mount,
+  Overview,
+  Project,
+  SessionResult,
+} from "./types";
+
+export class APIError extends Error {
+  code: string;
+  status: number;
+
+  constructor(message: string, code = "UNKNOWN", status = 0) {
+    super(message);
+    this.name = "APIError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+let csrfToken = "";
+
+export function setCSRFToken(value: string) {
+  csrfToken = value;
+}
+
+export function getCSRFToken() {
+  return csrfToken;
+}
+
+function errorMessage(data: unknown) {
+  if (typeof data === "object" && data !== null) {
+    const value = data as { error?: unknown; message?: unknown };
+    if (typeof value.error === "object" && value.error !== null) {
+      const nested = value.error as { message?: unknown; code?: unknown };
+      return {
+        message:
+          typeof nested.message === "string" ? nested.message : "请求失败",
+        code: typeof nested.code === "string" ? nested.code : "UNKNOWN",
+      };
+    }
+    if (typeof value.error === "string")
+      return { message: value.error, code: value.error };
+    if (typeof value.message === "string")
+      return { message: value.message, code: "UNKNOWN" };
+  }
+  return { message: "请求失败", code: "UNKNOWN" };
+}
+
+export async function api<T = unknown>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  const method = (options.method || "GET").toUpperCase();
+  if (
+    options.body &&
+    !(options.body instanceof FormData) &&
+    !headers.has("Content-Type")
+  ) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (
+    csrfToken &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    method !== "OPTIONS"
+  ) {
+    headers.set("X-CSRF-Token", csrfToken);
+  }
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      method,
+      headers,
+      credentials: "same-origin",
+    });
+  } catch {
+    connection.value = "offline";
+    throw new APIError("无法连接 Terra，请检查网络后重试。");
+  }
+  connection.value = response.status >= 500 ? "offline" : "online";
+  if (response.status === 401 && path !== "/api/v1/session")
+    window.dispatchEvent(new Event("mcpc-session-expired"));
+  if (response.status === 204) return undefined as T;
+  const data = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    const parsed = errorMessage(data);
+    throw new APIError(parsed.message, parsed.code, response.status);
+  }
+  return data as T;
+}
+
+export async function restoreSession() {
+  const result = await api<SessionResult>("/api/v1/session");
+  setCSRFToken(result.csrf_token);
+  return result;
+}
+
+export async function login(password: string) {
+  const result = await api<SessionResult>("/api/v1/session", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+  setCSRFToken(result.csrf_token);
+  return result;
+}
+
+export async function logout() {
+  await api<void>("/api/v1/session", { method: "DELETE" });
+  setCSRFToken("");
+}
+
+export const listLunas = () => api<Luna[]>("/api/v1/lunas");
+export const createLuna = (name: string) =>
+  api<EnrollmentResult>("/api/v1/lunas", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+export const rotateLunaToken = (id: string) =>
+  api<{ token: string; install_command: string }>(
+    `/api/v1/lunas/${id}/rotate-token`,
+    { method: "POST" },
+  );
+export const revokeLuna = (id: string) =>
+  api<{ revoked: boolean }>(`/api/v1/lunas/${id}/revoke`, { method: "POST" });
+export const browseLuna = (id: string, absolutePath: string) =>
+  api<DirectoryResult>(
+    `/api/v1/lunas/${id}/browse?path=${encodeURIComponent(absolutePath)}`,
+  );
+
+export const listProjects = () =>
+  api<import("./types").ProjectSummary[]>("/api/v1/projects");
+export const createProject = (name: string) =>
+  api<Project>("/api/v1/projects", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+export const renameProject = (id: string, name: string) =>
+  api<{ updated: boolean }>(`/api/v1/projects/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name }),
+  });
+export const deleteProject = (id: string) =>
+  api<{ deleted: boolean }>(`/api/v1/projects/${id}`, { method: "DELETE" });
+export const listMounts = (id: string) =>
+  api<Mount[]>(`/api/v1/projects/${id}/mounts`);
+export const addMount = (projectId: string, payload: Record<string, unknown>) =>
+  api<Mount>(`/api/v1/projects/${projectId}/mounts`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+export const updateMount = (
+  projectId: string,
+  mountId: string,
+  payload: Record<string, unknown>,
+) =>
+  api<{ updated: boolean }>(`/api/v1/projects/${projectId}/mounts/${mountId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+export const deleteMount = (projectId: string, mountId: string) =>
+  api<{ deleted: boolean }>(`/api/v1/projects/${projectId}/mounts/${mountId}`, {
+    method: "DELETE",
+  });
+
+export const loadOverview = () => api<Overview>("/api/v1/overview");

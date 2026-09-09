@@ -1,0 +1,48 @@
+<script setup lang="ts">
+import AppToggle from "./AppToggle.vue";
+type Permissions = {
+  read: boolean;
+  write: boolean;
+  execute: boolean;
+  http_fetch: boolean;
+};
+const props = defineProps<{ modelValue: Permissions; disabled?: boolean }>();
+const emit = defineEmits<{ "update:modelValue": [value: Permissions] }>();
+const items = [
+  { key: "read", label: "读取", description: "浏览、搜索和读取文件" },
+  { key: "write", label: "写入", description: "创建、修改和移动文件" },
+  {
+    key: "execute",
+    label: "执行",
+    description: "以 Luna 系统用户权限运行命令",
+  },
+  {
+    key: "http_fetch",
+    label: "本地服务访问",
+    description: "访问 Luna 托管进程提供的本地 HTTP 服务",
+  },
+] as const;
+function update(key: keyof Permissions, value: boolean) {
+  emit("update:modelValue", { ...props.modelValue, [key]: value });
+}
+</script>
+<template>
+  <fieldset class="permission-fieldset" :disabled="disabled">
+    <legend>访问权限</legend>
+    <div class="permission-grid">
+      <AppToggle
+        v-for="item in items"
+        :key="item.key"
+        :model-value="modelValue[item.key]"
+        :label="item.label"
+        :description="item.description"
+        :danger="item.key === 'execute'"
+        :disabled="disabled"
+        @update:model-value="update(item.key, $event)"
+      />
+    </div>
+    <p v-if="modelValue.execute" class="inline-warning">
+      执行权限允许以 Luna 所在系统用户的完整权限运行命令，请仅向可信项目开放。
+    </p>
+  </fieldset>
+</template>

@@ -1,0 +1,104 @@
+# MCPC (mcp-pc)
+
+MCPC connects a self-hosted `mcpc-terra` service with one or more personal
+computers running `mcpc-luna`. Terra exposes each project as an independent
+Model Context Protocol endpoint while Luna keeps the connection outbound.
+
+## Quick start
+
+Build both binaries:
+
+```sh
+make build VERSION=0.1.0
+```
+
+To serve local macOS/Linux installer downloads as well, build the four Luna
+artifacts and their checksum manifest:
+
+```sh
+make build-luna VERSION=0.1.0
+```
+
+Run terra locally:
+
+```sh
+MCPC_ADMIN_PASSWORD=change-me \
+MCPC_PUBLIC_URL=http://localhost:8080 \
+MCPC_DATA_PATH=./data/mcpc.db \
+./bin/mcpc-terra
+```
+
+For deployment, copy `deploy/.env.example` to `.env` and run:
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+The Compose file contains only the `mcpc-terra` service. It maps
+`${MCPC_PORT:-8080}` to the container's plain HTTP port 8080 and persists the
+SQLite database in the `mcpc-data` volume. MCPC does not install or manage
+Caddy, Nginx, Traefik, certificates, DNS, or HTTPS. Configure your own public
+domain and reverse proxy; it must forward ordinary HTTP, Streamable HTTP
+streaming responses, and WebSocket `Upgrade` connections to terra unchanged.
+
+The web console is available at `/login` and uses the single administrator
+password configured through `MCPC_ADMIN_PASSWORD` (there is no username
+field). Create a Luna, copy its one-time install command, then add its folders
+to a project. The project MCP URL is shown in the project page and remains
+stable when the project is renamed.
+
+The Vue 3 console is bundled into the Terra binary by `make build`; Node/npm
+are build-time dependencies only. For frontend-only development, run
+`cd web && npm run dev` while a Terra instance is listening on `:8080`.
+
+The generated command is shaped like:
+
+```sh
+curl -fsSL https://mcpc.example.com/install.sh | sh -s -- --token '<one-time-token>'
+```
+
+It installs a user-level launchd service on macOS or a systemd user service on
+Linux. Re-running it without a token upgrades the binary while keeping the
+device identity and Luna ID.
+
+## Public MCP/OAuth endpoints
+
+- `/mcp/{project_id}` — stateless Streamable HTTP MCP endpoint.
+- `/api/v1/session` — password-only browser session and CSRF bootstrap for the web console.
+- `/api/v1/overview` — authenticated Terra/Luna/project summary used by the dashboard.
+- `/.well-known/oauth-protected-resource/mcp/{project_id}` — project resource metadata.
+- `/.well-known/oauth-authorization-server` — OAuth discovery.
+- `/oauth/authorize`, `/oauth/token`, `/oauth/register`, `/oauth/revoke` — PKCE S256 OAuth endpoints.
+- `/agent/v1/enroll`, `/agent/v1/challenge`, `/agent/v1/connect` — Luna enrollment and reverse channel.
+
+The server uses SQLite with WAL and foreign keys. Create a consistent online
+backup with:
+
+```sh
+bin/mcpc-terra backup --data /data/mcpc.db --output /backup/mcpc.db
+```
+
+`MCPC_PUBLIC_URL` is the canonical OAuth issuer/resource base and should be a
+no-trailing-slash HTTPS URL in production. Do not rely on an arbitrary Host or
+Forwarded header to derive it.
+
+## Web console display contracts
+
+The project list retains its existing array shape and project fields, with
+`mount_count` and `mcp_url` added to each entry. Clients should use the returned
+canonical URL rather than reconstructing it from the browser host. Luna responses
+omit `last_seen` until the device has connected; the console also tolerates legacy
+zero timestamps.
+
+The authorization page receives validated client, project, resource and normalized
+scope information from Terra. Display names supplied in query parameters are not
+trusted. Posting `decision=deny` to the authorization endpoint validates the request
+and returns `access_denied` with the original state to the registered callback,
+without issuing a code or token. Existing signed-in sessions require CSRF protection
+for either decision. Recoverable consent errors return to the authorization page.
+
+Frontend checks are run with `cd web && npm test && npm run typecheck && npm run build`.
+Backend regression checks are run with `go test ./...`. Responsive and keyboard
+checks should additionally cover the shared navigation drawer, modal focus and
+focus restoration, narrow list cards, long paths, and retained data after refresh
+failure. Test resource creation and authorization against an isolated database.

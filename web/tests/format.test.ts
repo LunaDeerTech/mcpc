@@ -1,0 +1,48 @@
+import { describe, expect, it } from "vitest";
+import {
+  timestamp,
+  dateTime,
+  platform,
+  initialPermissions,
+  hasPermission,
+  absolutePath,
+} from "../src/format";
+describe("display contracts", () => {
+  it("never displays missing, invalid or Go zero dates as a historical connection", () => {
+    for (const value of [undefined, "", "invalid", "0001-01-01T00:00:00Z"]) {
+      expect(timestamp(value)).toBe(0);
+      expect(dateTime(value)).toBe("尚未连接");
+    }
+    expect(timestamp("2026-09-09T00:00:00Z")).toBeGreaterThan(0);
+  });
+  it("joins only available platform details", () => {
+    expect(platform({ os: "darwin", arch: "arm64" })).toBe(
+      "macOS · Apple Silicon",
+    );
+    expect(platform({ os: "linux" })).toBe("Linux");
+  });
+  it("starts each new permission form independently with read only", () => {
+    const previous = initialPermissions();
+    previous.execute = true;
+    previous.read = false;
+    expect(initialPermissions()).toEqual({
+      read: true,
+      write: false,
+      execute: false,
+      http_fetch: false,
+    });
+    expect(
+      hasPermission({
+        read: false,
+        write: false,
+        execute: false,
+        http_fetch: false,
+      }),
+    ).toBe(false);
+  });
+  it("validates absolute paths for the selected device", () => {
+    expect(absolutePath("/workspace", "linux")).toBe(true);
+    expect(absolutePath("workspace", "linux")).toBe(false);
+    expect(absolutePath("C:\\workspace", "windows")).toBe(true);
+  });
+});

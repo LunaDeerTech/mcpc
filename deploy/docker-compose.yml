@@ -1,0 +1,26 @@
+services:
+  mcpc-terra:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MCPC_PUBLIC_URL: ${MCPC_PUBLIC_URL:?set MCPC_PUBLIC_URL to the HTTPS URL users will configure in ChatGPT}
+      MCPC_ADMIN_PASSWORD: ${MCPC_ADMIN_PASSWORD:-}
+      MCPC_ADMIN_PASSWORD_FILE: ${MCPC_ADMIN_PASSWORD_FILE:-}
+      MCPC_LISTEN_ADDR: ${MCPC_LISTEN_ADDR:-:8080}
+      MCPC_DATA_PATH: ${MCPC_DATA_PATH:-/data/mcpc.db}
+      MCPC_LOG_LEVEL: ${MCPC_LOG_LEVEL:-info}
+      MCPC_LUNA_ARTIFACT_DIR: /opt/mcpc/luna
+    ports:
+      - "${MCPC_PORT:-8080}:8080"
+    volumes:
+      - mcpc-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  mcpc-data:

@@ -1,0 +1,27 @@
+{
+  "name": "mcpc-terra-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.468.0",
+    "vue": "^3.4.38",
+    "vue-router": "^4.4.3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^4.6.2",
+    "@vue/test-utils": "^2.5.0",
+    "jsdom": "^25.0.1",
+    "prettier": "^3.9.6",
+    "typescript": "5.5.4",
+    "vite": "^4.5.14",
+    "vitest": "^2.1.9",
+    "vue-tsc": "2.0.29"
+  }
+}

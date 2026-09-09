@@ -1,0 +1,74 @@
+import type { Luna } from "./types";
+export function timestamp(value?: string): number {
+  if (!value || value.startsWith("0001-")) return 0;
+  const n = Date.parse(value);
+  return Number.isFinite(n) ? n : 0;
+}
+export function dateTime(value?: string): string {
+  return timestamp(value)
+    ? new Intl.DateTimeFormat("zh-CN", {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }).format(new Date(value!))
+    : "尚未连接";
+}
+export function dateOnly(value?: string): string {
+  return timestamp(value)
+    ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium" }).format(
+        new Date(value!),
+      )
+    : "—";
+}
+export function platform(luna: Pick<Luna, "os" | "arch">): string {
+  const os =
+    (
+      { darwin: "macOS", linux: "Linux", windows: "Windows" } as Record<
+        string,
+        string
+      >
+    )[luna.os || ""] ||
+    luna.os ||
+    "平台未上报";
+  const arch =
+    luna.arch === "arm64" && luna.os === "darwin"
+      ? "Apple Silicon"
+      : luna.arch === "amd64"
+        ? "x64"
+        : luna.arch;
+  return [os, arch].filter(Boolean).join(" · ");
+}
+export function lunaStatus(luna: Luna): {
+  label: string;
+  tone: "success" | "danger" | "neutral";
+} {
+  return luna.revoked
+    ? { label: "已注销", tone: "danger" }
+    : luna.online
+      ? { label: "在线", tone: "success" }
+      : {
+          label: timestamp(luna.last_seen) ? "离线" : "待连接",
+          tone: "neutral",
+        };
+}
+export function fileSize(value?: number): string {
+  if (value === undefined) return "—";
+  if (value < 1024) return `${value} B`;
+  if (value < 1048576) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1048576).toFixed(1)} MB`;
+}
+export function initialPermissions() {
+  return { read: true, write: false, execute: false, http_fetch: false };
+}
+export function hasPermission(value: {
+  read: boolean;
+  write: boolean;
+  execute: boolean;
+  http_fetch: boolean;
+}) {
+  return value.read || value.write || value.execute || value.http_fetch;
+}
+export function absolutePath(value: string, os?: string) {
+  return os === "windows"
+    ? /^(?:[a-z]:[\\/]|\\\\)/i.test(value.trim())
+    : value.trim().startsWith("/");
+}

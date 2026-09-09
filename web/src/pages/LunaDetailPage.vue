@@ -1,0 +1,286 @@
+<script setup lang="ts">
+import { Monitor, RotateCcw, ShieldOff } from "lucide-vue-next";
+import { ref, computed } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import {
+  APIError,
+  listLunas,
+  browseLuna,
+  rotateLunaToken,
+  revokeLuna,
+} from "../api";
+import type { DirectoryResult } from "../types";
+import { usePageData } from "../composables/pageData";
+import { lunaStatus, platform, dateTime, absolutePath } from "../format";
+import PageHeader from "../components/PageHeader.vue";
+import RefreshButton from "../components/RefreshButton.vue";
+import LoadState from "../components/LoadState.vue";
+import StatusBadge from "../components/StatusBadge.vue";
+import ValueField from "../components/ValueField.vue";
+import DirectoryContents from "../components/DirectoryContents.vue";
+import AppModal from "../components/AppModal.vue";
+import EnrollmentModal from "../components/EnrollmentModal.vue";
+const route = useRoute(),
+  router = useRouter();
+const id = computed(() => String(route.params.id));
+const {
+  data: luna,
+  loading,
+  error,
+  updated,
+  refresh,
+} = usePageData(async () => {
+  const item = (await listLunas()).find((l) => l.id === id.value);
+  if (!item) throw new APIError("设备不存在", "NOT_FOUND", 404);
+  return item;
+}, id);
+const path = ref(""),
+  directory = ref<DirectoryResult | null>(null),
+  browseLoading = ref(false),
+  browseError = ref(""),
+  rotateOpen = ref(false),
+  revokeOpen = ref(false),
+  actionLoading = ref(false),
+  actionError = ref(""),
+  token = ref<{ token: string; install_command: string } | null>(null);
+let request = 0;
+async function browse() {
+  if (!luna.value || browseLoading.value) return;
+  if (!absolutePath(path.value, luna.value.os)) {
+    browseError.value = "请输入设备上的绝对路径。";
+    return;
+  }
+  const current = ++request;
+  browseLoading.value = true;
+  browseError.value = "";
+  directory.value = null;
+  try {
+    const result = await browseLuna(id.value, path.value.trim());
+    if (current === request) directory.value = result;
+  } catch (cause) {
+    browseError.value =
+      cause instanceof Error ? cause.message : "无法读取目录，请重试。";
+  } finally {
+    browseLoading.value = false;
+  }
+}
+async function action(kind: "rotate" | "revoke") {
+  if (actionLoading.value) return;
+  actionLoading.value = true;
+  actionError.value = "";
+  try {
+    if (kind === "rotate") {
+      token.value = await rotateLunaToken(id.value);
+      rotateOpen.value = false;
+    } else {
+      await revokeLuna(id.value);
+      await router.push("/lunas");
+    }
+  } catch (cause) {
+    actionError.value =
+      cause instanceof Error ? cause.message : "操作失败，请重试。";
+  } finally {
+    actionLoading.value = false;
+  }
+}
+</script>
+<template>
+  <div class="page-stack">
+    <PageHeader
+      :title="luna?.name || 'Luna 详情'"
+      back="/lunas"
+      back-label="Luna"
+      ><template #icon
+        ><span class="resource-icon"><Monitor :size="22" /></span></template
+      ><template v-if="luna" #status
+        ><StatusBadge v-bind="lunaStatus(luna)" /></template
+      ><template v-if="luna" #subtitle
+        ><ValueField :value="luna.id" label="ID" compact /></template
+      ><RefreshButton :loading="loading" @click="refresh()" /></PageHeader
+    ><LoadState
+      :loading="loading"
+      :error="error"
+      :has-data="Boolean(luna)"
+      :updated="updated"
+      @retry="refresh()"
+    />
+    <template v-if="luna"
+      ><section class="panel device-info">
+        <dl>
+          <div>
+            <dt>平台</dt>
+            <dd>
+              {{ platform(luna)
+              }}<small>{{
+                [luna.os, luna.arch].filter(Boolean).join(" / ") || "尚未上报"
+              }}</small>
+            </dd>
+          </div>
+          <div>
+            <dt>客户端版本</dt>
+            <dd>{{ luna.version || "未上报" }}</dd>
+          </div>
+          <div>
+            <dt>最近心跳</dt>
+            <dd>{{ dateTime(luna.last_seen) }}</dd>
+          </div>
+        </dl>
+      </section>
+      <section class="panel">
+        <header class="panel-heading">
+          <div>
+            <h2>查看目录内容</h2>
+            <p>输入此设备上的绝对路径，查看目录中的文件和文件夹。</p>
+          </div>
+        </header>
+        <div class="panel-body stack">
+          <div v-if="!luna.online || luna.revoked" class="notice">
+            <span>{{
+              luna.revoked
+                ? "此设备已注销，无法继续访问。"
+                : "设备尚未在线，请先启动 Luna 客户端。"
+            }}</span
+            ><button
+              v-if="!luna.revoked"
+              class="button secondary small"
+              :disabled="loading"
+              @click="refresh()"
+            >
+              刷新状态
+            </button>
+          </div>
+          <form class="browse-form" @submit.prevent="browse">
+            <div class="field">
+              <label for="browse-path">绝对路径</label
+              ><input
+                id="browse-path"
+                v-model="path"
+                :placeholder="
+                  luna.os === 'linux'
+                    ? '/home/user/projects'
+                    : '/Users/your-name/Projects'
+                "
+                :disabled="browseLoading || !luna.online || luna.revoked"
+                :aria-invalid="Boolean(browseError)"
+                aria-describedby="browse-error"
+              />
+            </div>
+            <button
+              class="button primary"
+              :disabled="
+                browseLoading || !luna.online || luna.revoked || !path.trim()
+              "
+            >
+              {{ browseLoading ? "读取中…" : "查看内容" }}
+            </button>
+          </form>
+          <p
+            v-if="browseError"
+            id="browse-error"
+            class="form-error"
+            role="alert"
+          >
+            {{ browseError }}
+          </p>
+          <div v-if="browseLoading" class="loading-panel compact" role="status">
+            <span class="spinner" />正在读取目录…
+          </div>
+          <DirectoryContents v-if="directory" :result="directory" />
+        </div>
+      </section>
+      <section class="panel settings-panel">
+        <div class="setting-row">
+          <div>
+            <h2>注册令牌</h2>
+            <p>重新生成一次性安装命令，旧的未使用令牌会失效。</p>
+          </div>
+          <button
+            class="button secondary"
+            :disabled="luna.revoked"
+            @click="
+              actionError = '';
+              rotateOpen = true;
+            "
+          >
+            <RotateCcw :size="16" />轮换令牌
+          </button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <h2>注销设备</h2>
+            <p>断开 Luna 连接，关联挂载将无法访问。</p>
+          </div>
+          <button
+            class="button danger"
+            :disabled="luna.revoked"
+            @click="
+              actionError = '';
+              revokeOpen = true;
+            "
+          >
+            <ShieldOff :size="16" />注销 Luna
+          </button>
+        </div>
+      </section></template
+    >
+    <AppModal
+      :open="rotateOpen"
+      :title="`轮换令牌 · ${luna?.name || ''}`"
+      :busy="actionLoading"
+      @close="rotateOpen = false"
+      ><p>旧的未使用令牌会立即失效。确认后请在 15 分钟内运行新的安装命令。</p>
+      <p v-if="actionError" class="form-error" role="alert">
+        {{ actionError }}
+      </p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="actionLoading"
+            @click="rotateOpen = false"
+          >
+            取消</button
+          ><button
+            class="button primary"
+            :disabled="actionLoading"
+            @click="action('rotate')"
+          >
+            {{ actionLoading ? "生成中…" : "确认轮换" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="revokeOpen"
+      :title="`注销 Luna · ${luna?.name || ''}`"
+      :busy="actionLoading"
+      @close="revokeOpen = false"
+      ><p>注销后设备会立即断开，关联挂载将无法访问。此操作不可撤销。</p>
+      <p v-if="actionError" class="form-error" role="alert">
+        {{ actionError }}
+      </p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="actionLoading"
+            @click="revokeOpen = false"
+          >
+            取消</button
+          ><button
+            class="button danger"
+            :disabled="actionLoading"
+            @click="action('revoke')"
+          >
+            {{ actionLoading ? "注销中…" : "确认注销" }}
+          </button>
+        </div></template
+      ></AppModal
+    ><EnrollmentModal
+      :result="token"
+      :name="luna?.name || ''"
+      :luna-id="id"
+      @close="token = null"
+    />
+  </div>
+</template>

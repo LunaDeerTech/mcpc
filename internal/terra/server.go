@@ -1,0 +1,1259 @@
+package terra
+
+import (
+	"bytes"
+	"context"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LunaDeerTech/mcpc/internal/agent"
+	"github.com/LunaDeerTech/mcpc/internal/auth"
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
+	"github.com/LunaDeerTech/mcpc/internal/store"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+//go:embed assets/install.sh
+var embeddedInstallScript embed.FS
+
+const defaultVersion = "0.1.0"
+
+type Config struct {
+	ListenAddr       string
+	PublicURL        string
+	AdminPassword    string
+	DataPath         string
+	LunaArtifactsDir string
+	Version          string
+	Web              fs.FS
+}
+
+type Server struct {
+	cfg         Config
+	store       *store.Store
+	auth        *auth.Service
+	broker      *agent.Broker
+	router      http.Handler
+	mcp         *mcp.StreamableHTTPHandler
+	close       sync.Once
+	agentRateMu sync.Mutex
+	agentRate   map[string]agentRateEntry
+}
+
+type agentRateEntry struct {
+	started time.Time
+	count   int
+}
+
+type claimsContextKey struct{}
+
+func New(cfg Config) (*Server, error) {
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = ":8080"
+	}
+	if cfg.DataPath == "" {
+		cfg.DataPath = filepath.Join("data", "mcpc.db")
+	}
+	if cfg.Version == "" {
+		cfg.Version = defaultVersion
+	}
+	if cfg.LunaArtifactsDir == "" {
+		cfg.LunaArtifactsDir = filepath.Join("artifacts", "luna")
+	}
+	if strings.TrimSpace(cfg.PublicURL) == "" {
+		return nil, errors.New("MCPC_PUBLIC_URL is required")
+	}
+	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
+	if cfg.AdminPassword == "" {
+		return nil, errors.New("MCPC_ADMIN_PASSWORD is required")
+	}
+	s, err := store.Open(cfg.DataPath)
+	if err != nil {
+		return nil, err
+	}
+	a, err := auth.New(s, cfg.PublicURL, cfg.AdminPassword)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	t := &Server{cfg: cfg, store: s, auth: a, broker: agent.NewBroker(s), agentRate: make(map[string]agentRateEntry)}
+	t.mcp = mcp.NewStreamableHTTPHandler(t.newMCPServer, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	t.router = t.routes()
+	return t, nil
+}
+
+func (s *Server) Close() error {
+	var err error
+	s.close.Do(func() {
+		s.broker.Close()
+		err = s.store.Close()
+	})
+	return err
+}
+
+func (s *Server) Store() *store.Store   { return s.store }
+func (s *Server) Auth() *auth.Service   { return s.auth }
+func (s *Server) Broker() *agent.Broker { return s.broker }
+func (s *Server) Handler() http.Handler { return s.router }
+func (s *Server) Backup(path string) error {
+	return s.store.Backup(path)
+}
+
+func (s *Server) routes() http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
+			next.ServeHTTP(w, req)
+		})
+	})
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Body != nil {
+				// A 1 MiB file is base64-encoded in JSON, so allow a little
+				// protocol overhead while still rejecting unbounded requests.
+				req.Body = http.MaxBytesReader(w, req.Body, 4<<20)
+			}
+			next.ServeHTTP(w, req)
+		})
+	})
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, "ok\n")
+	})
+	r.Get("/readyz", s.ready)
+
+	r.Get("/.well-known/oauth-authorization-server", s.auth.AuthorizationServerMetadata)
+	r.Get("/.well-known/oauth-protected-resource/mcp/{project_id}", func(w http.ResponseWriter, r *http.Request) {
+		projectID := chi.URLParam(r, "project_id")
+		if _, err := s.store.GetProject(projectID); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.auth.ProtectedResource(w, r, projectID)
+	})
+	r.Get("/oauth/authorize", s.oauthAuthorizePage)
+	r.Post("/oauth/authorize", s.auth.Authorization)
+	r.Post("/oauth/token", s.auth.Token)
+	r.Post("/oauth/register", s.auth.RegisterClient)
+	r.Post("/oauth/revoke", s.auth.Revoke)
+
+	r.Get("/login", s.frontendPage)
+	r.Post("/login", s.auth.Login)
+	r.Get("/logout", s.auth.Logout)
+	r.Post("/logout", s.auth.Logout)
+
+	r.Post("/agent/v1/enroll", s.enrollAgent)
+	r.Get("/agent/v1/challenge", s.agentChallenge)
+	r.Get("/agent/v1/connect", s.agentConnect)
+
+	r.Get("/install.sh", s.installScript)
+	r.Get("/downloads/luna/manifest", s.downloadManifest)
+	r.Get("/downloads/luna/{os}/{arch}", s.downloadLuna)
+
+	// A project MCP endpoint is stateless: each request creates an SDK server
+	// containing only that project's tools and resource template.
+	r.With(s.mcpAuth).Handle("/mcp/{project_id}", s.mcp)
+	r.With(s.mcpAuth).Handle("/mcp/{project_id}/", s.mcp)
+
+	// Session endpoints are intentionally public so the SPA can establish a
+	// browser session before the authenticated API middleware is applied.
+	r.Get("/api/v1/session", s.auth.Session)
+	r.Post("/api/v1/session", s.auth.Session)
+	r.Delete("/api/v1/session", s.auth.Session)
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Use(s.auth.RequireSession)
+		api.Get("/overview", s.overview)
+		api.Get("/lunas", s.listLunas)
+		api.Post("/lunas", s.createLuna)
+		api.Post("/lunas/{luna_id}/rotate-token", s.rotateLunaToken)
+		api.Post("/lunas/{luna_id}/revoke", s.revokeLuna)
+		api.Get("/lunas/{luna_id}/browse", s.browseLuna)
+		api.Get("/projects", s.listProjects)
+		api.Post("/projects", s.createProject)
+		api.Patch("/projects/{project_id}", s.renameProject)
+		api.Post("/projects/{project_id}", s.renameProject)
+		api.Delete("/projects/{project_id}", s.deleteProject)
+		api.Post("/projects/{project_id}/delete", s.deleteProject)
+		api.Get("/projects/{project_id}/mounts", s.listMounts)
+		api.Post("/projects/{project_id}/mounts", s.addMount)
+		api.Patch("/projects/{project_id}/mounts/{mount_id}", s.updateMount)
+		api.Post("/projects/{project_id}/mounts/{mount_id}", s.updateMount)
+		api.Delete("/projects/{project_id}/mounts/{mount_id}", s.deleteMount)
+		api.Post("/projects/{project_id}/mounts/{mount_id}/delete", s.deleteMount)
+	})
+
+	r.With(s.auth.RequireSession).Get("/", s.frontendPage)
+	r.With(s.auth.RequireSession).Get("/lunas", s.frontendPage)
+	r.With(s.auth.RequireSession).Get("/lunas/{luna_id}", s.frontendPage)
+	r.With(s.auth.RequireSession).Get("/projects", s.frontendPage)
+	r.With(s.auth.RequireSession).Get("/projects/{project_id}", s.frontendPage)
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		// Keep unknown API/protocol paths as API errors instead of serving the
+		// SPA index, which makes client-side failures much easier to diagnose.
+		for _, prefix := range []string{"/api", "/mcp", "/oauth", "/agent", "/downloads", "/.well-known"} {
+			if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
+				auth.JSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+				return
+			}
+		}
+		if s.cfg.Web == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveFrontend(w, r)
+	})
+	return r
+}
+
+func (s *Server) oauthAuthorizePage(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.auth.ValidateAuthorizationRequest(r.URL.Query()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// Browsers apply form-action to the redirect after the consent POST too.
+	// Permit only this validated callback origin, while keeping other pages
+	// restricted to same-origin submissions.
+	callback, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
+	origin := callback.Scheme + "://" + callback.Host
+	if strings.ContainsAny(origin, "; \t\r\n") {
+		http.Error(w, "invalid callback origin", http.StatusBadRequest)
+		return
+	}
+	policy := w.Header().Get("Content-Security-Policy")
+	w.Header().Set("Content-Security-Policy", strings.Replace(policy, "form-action 'self'", "form-action 'self' "+origin, 1))
+	if s.cfg.Web == nil {
+		s.auth.Authorization(w, r)
+		return
+	}
+	s.serveFrontend(w, r)
+}
+
+// frontendPage serves the embedded Vue application for every user-facing
+// route. The legacy template handlers remain available as a development
+// fallback when a Server is constructed without Web (for example, by small
+// package-level tests).
+func (s *Server) frontendPage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Web == nil {
+		switch {
+		case r.URL.Path == "/":
+			s.dashboard(w, r)
+		case r.URL.Path == "/login":
+			s.auth.Login(w, r)
+		case strings.HasPrefix(r.URL.Path, "/lunas/"):
+			s.lunaPage(w, r)
+		case strings.HasPrefix(r.URL.Path, "/projects/"):
+			s.projectPage(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
+	s.serveFrontend(w, r)
+}
+
+func (s *Server) serveFrontend(w http.ResponseWriter, r *http.Request) {
+	requestedPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	requestPath := requestedPath
+	if requestPath == "." || requestPath == "" || !fs.ValidPath(requestPath) {
+		requestPath = "index.html"
+	}
+	data, err := fs.ReadFile(s.cfg.Web, requestPath)
+	if err != nil {
+		// Missing hashed assets must remain a real 404. Only extensionless
+		// application routes fall back to index.html for Vue Router.
+		if requestedPath == "assets" || strings.HasPrefix(requestedPath, "assets/") || path.Ext(requestedPath) != "" {
+			http.NotFound(w, r)
+			return
+		}
+		requestPath = "index.html"
+		data, err = fs.ReadFile(s.cfg.Web, requestPath)
+	}
+	if err != nil {
+		http.Error(w, "frontend unavailable", http.StatusInternalServerError)
+		return
+	}
+	contentType := mime.TypeByExtension(path.Ext(requestPath))
+	if contentType == "" {
+		contentType = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", contentType)
+	if requestPath == "index.html" {
+		w.Header().Set("Cache-Control", "no-cache")
+		if r.URL.Path == "/oauth/authorize" {
+			display, err := s.auth.AuthorizationDisplay(r.URL.Query())
+			if err != nil {
+				http.Error(w, "invalid authorization request", http.StatusBadRequest)
+				return
+			}
+			payload, _ := json.Marshal(display)
+			element := append([]byte(`<script id="mcpc-oauth-context" type="application/json">`), payload...)
+			element = append(element, []byte(`</script>`)...)
+			if bytes.Contains(data, []byte("</head>")) {
+				data = bytes.Replace(data, []byte("</head>"), append(element, []byte("</head>")...), 1)
+			} else {
+				data = append(element, data...)
+			}
+		}
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	_, _ = w.Write(data)
+}
+
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DB().PingContext(r.Context()); err != nil {
+		auth.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) allowAgentRate(r *http.Request, prefix string, max int, window time.Duration) bool {
+	key := prefix + ":" + r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		key = prefix + ":" + host
+	}
+	now := time.Now()
+	s.agentRateMu.Lock()
+	defer s.agentRateMu.Unlock()
+	if s.agentRate == nil {
+		s.agentRate = make(map[string]agentRateEntry)
+	}
+	entry := s.agentRate[key]
+	if entry.started.IsZero() || now.Sub(entry.started) >= window {
+		entry = agentRateEntry{started: now}
+	}
+	entry.count++
+	s.agentRate[key] = entry
+	return entry.count <= max
+}
+
+func (s *Server) mcpAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		projectID := chi.URLParam(r, "project_id")
+		if _, err := s.store.GetProject(projectID); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		resource := s.auth.ProjectResource(projectID)
+		claims, err := s.auth.AuthenticateBearer(r, resource, "")
+		if err != nil {
+			metadata := s.cfg.PublicURL + "/.well-known/oauth-protected-resource/mcp/" + url.PathEscape(projectID)
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+metadata+`", scope="files.read files.write commands.execute http.fetch"`)
+			auth.JSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token", "error_description": err.Error()})
+			return
+		}
+		ctx := context.WithValue(r.Context(), claimsContextKey{}, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) newMCPServer(r *http.Request) *mcp.Server {
+	projectID := chi.URLParam(r, "project_id")
+	claims, _ := r.Context().Value(claimsContextKey{}).(*auth.Claims)
+	server := mcp.NewServer(&mcp.Implementation{Name: "mcpc-terra", Version: s.cfg.Version}, &mcp.ServerOptions{SchemaCache: mcp.NewSchemaCache()})
+	addProjectTools(s, server, projectID, claims)
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "mcpc://mount/{mount_id}/{relative_path}",
+		Name:        "mounted-file",
+		Title:       "Mounted file",
+		Description: "Read a file from an authorized MCPC mount.",
+	}, s.resourceReadHandler(projectID, claims))
+	return server
+}
+
+type toolFunc[In any] func(context.Context, *auth.Claims, string, In) (any, error)
+
+// projectContextKey is kept separate from claimsContextKey because the SDK
+// invokes handlers with its own derived context. newMCPServer installs both
+// values on the server request context through the stateless handler wrapper.
+type projectContextKey struct{}
+
+func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mountID, operation, scope string, payload any) (any, error) {
+	if claims == nil || !claims.Scopes[scope] {
+		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant " + scope}
+	}
+	mount, err := s.store.GetMount(mountID)
+	if err != nil || mount.ProjectID != projectID {
+		return nil, codedError{"PERMISSION_DENIED", "mount is not part of this project"}
+	}
+	luna, err := s.store.GetLuna(mount.LunaID)
+	if err != nil || luna.Revoked {
+		return nil, codedError{"LUNA_OFFLINE", "Luna is unavailable"}
+	}
+	if !s.mountAllows(mount, scope) {
+		return nil, codedError{"PERMISSION_DENIED", "mount permission is disabled"}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	request := protocol.Request{ProjectID: projectID, MountID: mount.ID, MountPath: mount.Path, Permissions: map[string]bool{"read": mount.CanRead, "write": mount.CanWrite, "execute": mount.CanExec, "http_fetch": mount.CanHTTP}, Payload: raw}
+	started := time.Now()
+	callCtx := ctx
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, 15*time.Minute)
+		defer cancel()
+	}
+	response, dispatchErr := s.broker.Dispatch(callCtx, mount.LunaID, operation, request)
+	duration := time.Since(started)
+	if dispatchErr != nil {
+		code := "UNKNOWN_OUTCOME"
+		if errors.Is(dispatchErr, agent.ErrOffline) {
+			code = "LUNA_OFFLINE"
+		} else if errors.Is(dispatchErr, context.DeadlineExceeded) {
+			code = "TIMEOUT"
+		}
+		_ = s.store.RecordAudit(projectID, mount.ID, operation, "error", code, duration, 0)
+		return nil, codedError{code, dispatchErr.Error()}
+	}
+	if !response.OK {
+		code := response.Code
+		if code == "" {
+			code = "OPERATION_FAILED"
+		}
+		_ = s.store.RecordAudit(projectID, mount.ID, operation, "error", code, duration, int64(len(response.Payload)))
+		return nil, codedError{code, response.Message}
+	}
+	var out any
+	if len(response.Payload) != 0 {
+		if err := json.Unmarshal(response.Payload, &out); err != nil {
+			return nil, err
+		}
+	}
+	_ = s.store.RecordAudit(projectID, mount.ID, operation, "ok", "", duration, int64(len(response.Payload)))
+	return out, nil
+}
+
+func (s *Server) mountAllows(mount *store.Mount, scope string) bool {
+	switch scope {
+	case "files.read":
+		return mount.CanRead
+	case "files.write":
+		return mount.CanWrite
+	case "commands.execute":
+		return mount.CanExec
+	case "http.fetch":
+		return mount.CanHTTP
+	default:
+		return false
+	}
+}
+
+type codedError struct{ code, message string }
+
+func (e codedError) Error() string {
+	if e.message == "" {
+		return e.code
+	}
+	return e.code + ": " + e.message
+}
+
+type mountArgs struct {
+	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
+}
+type pathArgs struct {
+	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Path    string `json:"path,omitempty" jsonschema:"path relative to the mount"`
+}
+type readArgs struct {
+	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Path    string `json:"path" jsonschema:"path relative to the mount"`
+	Offset  int64  `json:"offset,omitempty" jsonschema:"byte offset"`
+	Limit   int64  `json:"limit,omitempty" jsonschema:"maximum 1 MiB per call"`
+}
+type searchArgs struct {
+	MountID       string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Path          string `json:"path,omitempty" jsonschema:"directory relative to the mount"`
+	Query         string `json:"query" jsonschema:"text or regular expression"`
+	Glob          string `json:"glob,omitempty" jsonschema:"optional path glob"`
+	Regex         bool   `json:"regex,omitempty"`
+	CaseSensitive bool   `json:"case_sensitive,omitempty"`
+	MaxResults    int    `json:"max_results,omitempty"`
+}
+type writeArgs struct {
+	MountID        string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Path           string `json:"path" jsonschema:"path relative to the mount"`
+	Content        string `json:"content" jsonschema:"UTF-8 text or base64"`
+	Encoding       string `json:"encoding,omitempty" jsonschema:"utf8 or base64"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty" jsonschema:"optimistic-lock hash"`
+	CreateParents  bool   `json:"create_parents,omitempty"`
+}
+type patchArgs struct {
+	MountID        string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Patch          string `json:"patch" jsonschema:"*** Update File patch"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+}
+type moveArgs struct {
+	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Source  string `json:"source" jsonschema:"source path relative to mount"`
+	Target  string `json:"target" jsonschema:"target path relative to mount"`
+}
+type commandArgs struct {
+	MountID string            `json:"mount_id" jsonschema:"stable mount UUID"`
+	Command string            `json:"command" jsonschema:"shell command; high risk"`
+	CWD     string            `json:"cwd,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Timeout int               `json:"timeout_seconds,omitempty"`
+}
+type startArgs struct {
+	MountID string            `json:"mount_id" jsonschema:"stable mount UUID"`
+	Command string            `json:"command" jsonschema:"long-running shell command; high risk"`
+	CWD     string            `json:"cwd,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	PortEnv string            `json:"port_env,omitempty"`
+}
+type processArgs struct {
+	MountID   string `json:"mount_id" jsonschema:"stable mount UUID"`
+	ProcessID string `json:"process_id,omitempty"`
+	Stream    string `json:"stream,omitempty"`
+	Cursor    uint64 `json:"cursor,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+type fetchArgs struct {
+	MountID   string            `json:"mount_id" jsonschema:"stable mount UUID"`
+	ProcessID string            `json:"process_id" jsonschema:"managed process UUID"`
+	Path      string            `json:"path" jsonschema:"relative URL path"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Method    string            `json:"method,omitempty" jsonschema:"GET or HEAD"`
+}
+
+func readOnlyAnnotations() *mcp.ToolAnnotations {
+	falseValue := false
+	return &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &falseValue, OpenWorldHint: &falseValue}
+}
+func writeAnnotations(destructive bool) *mcp.ToolAnnotations {
+	open := false
+	return &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &destructive, OpenWorldHint: &open}
+}
+func openWorldAnnotations() *mcp.ToolAnnotations {
+	trueValue := true
+	falseValue := false
+	return &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &falseValue, OpenWorldHint: &trueValue}
+}
+
+func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *auth.Claims) {
+	// The SDK passes a derived context to handlers. Wrap the server's tool
+	// callbacks by putting the request identity into the context they receive.
+	// Stateless requests have one server, so a small context-aware dispatcher is
+	// sufficient and keeps project routing out of tool arguments.
+	_ = claims
+	addToolWithProject(server, projectID, claims, "list_mounts", "List authorized project mounts", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, _ struct{}) (any, error) {
+		if c == nil || !c.Scopes["files.read"] {
+			return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant files.read"}
+		}
+		mounts, err := s.store.ListMounts(p)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0, len(mounts))
+		for _, m := range mounts {
+			out = append(out, map[string]any{"mount_id": m.ID, "luna_id": m.LunaID, "luna_name": m.LunaName, "path": m.Path, "display_name": m.LunaName + ":" + m.Path, "read": m.CanRead, "write": m.CanWrite, "execute": m.CanExec, "http_fetch": m.CanHTTP, "online": s.broker.Online(m.LunaID)})
+		}
+		return map[string]any{"project_id": p, "mounts": out}, nil
+	})
+	addToolWithProject(server, projectID, claims, "list_directory", "List entries in a mounted directory", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "list_directory", "files.read", protocol.PathRequest{Path: in.Path})
+	})
+	addToolWithProject(server, projectID, claims, "stat_path", "Stat a mounted path", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "stat_path", "files.read", protocol.PathRequest{Path: in.Path})
+	})
+	addToolWithProject(server, projectID, claims, "read_file", "Read UTF-8 or base64 file content", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in readArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "read_file", "files.read", protocol.FileReadRequest{Path: in.Path, Offset: in.Offset, Limit: in.Limit})
+	})
+	addToolWithProject(server, projectID, claims, "search_files", "Search text files under a mount", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in searchArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "search_files", "files.read", protocol.SearchRequest{Path: in.Path, Query: in.Query, Glob: in.Glob, Regex: in.Regex, CaseSensitive: in.CaseSensitive, MaxResults: in.MaxResults})
+	})
+	addToolWithProject(server, projectID, claims, "write_file", "Atomically write a file with optional optimistic locking", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in writeArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "write_file", "files.write", protocol.FileWriteRequest{Path: in.Path, Content: in.Content, Encoding: in.Encoding, ExpectedSHA256: in.ExpectedSHA256, CreateParents: in.CreateParents})
+	})
+	addToolWithProject(server, projectID, claims, "apply_patch", "Apply an optimistic-locking text patch", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in patchArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "apply_patch", "files.write", protocol.PatchRequest{Patch: in.Patch, ExpectedSHA256: in.ExpectedSHA256})
+	})
+	addToolWithProject(server, projectID, claims, "create_directory", "Create a directory", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "create_directory", "files.write", protocol.PathRequest{Path: in.Path})
+	})
+	addToolWithProject(server, projectID, claims, "copy_path", "Copy a file or directory within a mount", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in moveArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "copy_path", "files.write", protocol.MoveCopyRequest{Source: in.Source, Target: in.Target})
+	})
+	addToolWithProject(server, projectID, claims, "move_path", "Move a path within a mount", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in moveArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "move_path", "files.write", protocol.MoveCopyRequest{Source: in.Source, Target: in.Target})
+	})
+	addToolWithProject(server, projectID, claims, "delete_path", "Delete a path from a mount; high risk", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "delete_path", "files.write", protocol.PathRequest{Path: in.Path})
+	})
+	addToolWithProject(server, projectID, claims, "run_command", "Run a non-interactive shell command; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in commandArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "run_command", "commands.execute", protocol.RunCommandRequest{Command: in.Command, CWD: in.CWD, Env: in.Env, Timeout: in.Timeout})
+	})
+	addToolWithProject(server, projectID, claims, "start_process", "Start a managed process and allocate a loopback PORT; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in startArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "start_process", "commands.execute", protocol.StartProcessRequest{Command: in.Command, CWD: in.CWD, Env: in.Env, PortEnv: in.PortEnv})
+	})
+	addToolWithProject(server, projectID, claims, "list_processes", "List managed processes for a mount", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in mountArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "list_processes", "commands.execute", protocol.ProcessOutputRequest{})
+	})
+	addToolWithProject(server, projectID, claims, "read_process_output", "Read managed process output using a cursor", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in processArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "read_process_output", "commands.execute", protocol.ProcessOutputRequest{ProcessID: in.ProcessID, Stream: in.Stream, Cursor: in.Cursor, Limit: in.Limit})
+	})
+	addToolWithProject(server, projectID, claims, "stop_process", "Stop a managed process group; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in processArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "stop_process", "commands.execute", protocol.StopProcessRequest{ProcessID: in.ProcessID})
+	})
+	addToolWithProject(server, projectID, claims, "http_fetch", "GET or HEAD a path on a managed loopback process", "http.fetch", openWorldAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in fetchArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "http_fetch", "http.fetch", protocol.HTTPFetchRequest{ProcessID: in.ProcessID, Path: in.Path, Headers: in.Headers, Method: in.Method})
+	})
+}
+
+func addToolWithProject[In any](server *mcp.Server, projectID string, claims *auth.Claims, name, description, scope string, annotations *mcp.ToolAnnotations, fn toolFunc[In]) {
+	meta := mcp.Meta{"securitySchemes": []any{map[string]any{"type": "oauth2", "scopes": []string{scope}}}}
+	mcp.AddTool[In, any](server, &mcp.Tool{Name: name, Description: description, Annotations: annotations, Meta: meta}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		ctx = context.WithValue(ctx, claimsContextKey{}, claims)
+		ctx = context.WithValue(ctx, projectContextKey{}, projectID)
+		out, err := fn(ctx, claims, projectID, input)
+		return nil, out, err
+	})
+}
+
+func (s *Server) resourceReadHandler(projectID string, claims *auth.Claims) mcp.ResourceHandler {
+	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		if claims == nil || !claims.Scopes["files.read"] {
+			return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant files.read"}
+		}
+		u, err := url.Parse(req.Params.URI)
+		if err != nil || u.Scheme != "mcpc" || u.Host != "mount" {
+			return nil, mcp.ResourceNotFoundError(req.Params.URI)
+		}
+		parts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+		if len(parts) < 2 || parts[0] == "" {
+			return nil, mcp.ResourceNotFoundError(req.Params.URI)
+		}
+		relative, err := url.PathUnescape(strings.Join(parts[1:], "/"))
+		if err != nil {
+			return nil, err
+		}
+		out, err := s.call(ctx, claims, projectID, parts[0], "read_file", "files.read", protocol.FileReadRequest{Path: relative, Limit: 1 << 20})
+		if err != nil {
+			return nil, err
+		}
+		file, ok := out.(map[string]any)
+		if !ok {
+			return nil, errors.New("invalid file result")
+		}
+		content, _ := file["content"].(string)
+		encoding, _ := file["encoding"].(string)
+		contents := &mcp.ResourceContents{URI: req.Params.URI, MIMEType: "text/plain"}
+		if encoding == "base64" {
+			contents.MIMEType = "application/octet-stream"
+			contents.Blob, err = base64.StdEncoding.DecodeString(content)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			contents.Text = content
+		}
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{contents}}, nil
+	}
+}
+
+type enrollmentRequest struct {
+	Token     string `json:"token"`
+	PublicKey string `json:"public_key"`
+	Version   string `json:"version,omitempty"`
+	OS        string `json:"os,omitempty"`
+	Arch      string `json:"arch,omitempty"`
+}
+
+func (s *Server) enrollAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAgentRate(r, "enroll", 10, time.Hour) {
+		auth.JSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_requests"})
+		return
+	}
+	var req enrollmentRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+	luna, err := s.store.EnrollLuna(req.Token, req.PublicKey, req.Version, req.OS, req.Arch)
+	if err != nil {
+		auth.JSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	auth.JSON(w, http.StatusOK, map[string]any{"luna_id": luna.ID, "name": luna.Name, "terra_url": s.cfg.PublicURL, "version": s.cfg.Version})
+}
+
+func (s *Server) agentChallenge(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAgentRate(r, "challenge", 60, 5*time.Minute) {
+		auth.JSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_requests"})
+		return
+	}
+	nonce, expires, err := s.broker.IssueChallenge(r.URL.Query().Get("luna_id"))
+	if err != nil {
+		auth.JSON(w, http.StatusUnauthorized, map[string]string{"error": "challenge_denied"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	auth.JSON(w, http.StatusOK, map[string]any{"nonce": nonce, "expires_at": expires.Format(time.RFC3339Nano)})
+}
+
+func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
+	lunaID := r.URL.Query().Get("luna_id")
+	if err := s.broker.VerifyChallenge(lunaID, r.URL.Query().Get("nonce"), r.URL.Query().Get("signature"), r.URL.Query().Get("timestamp")); err != nil {
+		auth.JSON(w, http.StatusUnauthorized, map[string]string{"error": "challenge_denied"})
+		return
+	}
+	if err := s.broker.ServeAgent(w, r, lunaID); err != nil {
+		return
+	}
+}
+
+func (s *Server) installScript(w http.ResponseWriter, _ *http.Request) {
+	data, err := embeddedInstallScript.ReadFile("assets/install.sh")
+	if err != nil {
+		http.Error(w, "installer unavailable", http.StatusInternalServerError)
+		return
+	}
+	// The installer is streamed through `sh`, so it cannot infer the URL it
+	// was downloaded from. Inject the configured canonical URL into the script
+	// while keeping MCPC_TERRA_URL/--terra available as explicit overrides.
+	data = []byte(strings.ReplaceAll(string(data), "__MCPC_PUBLIC_URL__", shellQuote(s.cfg.PublicURL)))
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) downloadLuna(w http.ResponseWriter, r *http.Request) {
+	goos, arch := chi.URLParam(r, "os"), chi.URLParam(r, "arch")
+	if (goos != "darwin" && goos != "linux") || (arch != "amd64" && arch != "arm64") {
+		http.NotFound(w, r)
+		return
+	}
+	name := "mcpc-luna-" + goos + "-" + arch
+	path := filepath.Join(s.cfg.LunaArtifactsDir, name)
+	if filepath.Clean(path) != path {
+		http.NotFound(w, r)
+		return
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="mcpc-luna"`)
+	if info, err := file.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	}
+	_, _ = io.Copy(w, file)
+}
+
+func (s *Server) downloadManifest(w http.ResponseWriter, r *http.Request) {
+	path := filepath.Join(s.cfg.LunaArtifactsDir, "SHA256SUMS")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write(data)
+}
+
+func decodeBody(r *http.Request, target any) error {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(target)
+	}
+	if err := r.ParseForm(); err != nil {
+		return err
+	}
+	data := make(map[string]any)
+	for key, vals := range r.Form {
+		if len(vals) > 0 {
+			value := any(vals[0])
+			switch key {
+			case "read", "write", "execute", "http_fetch":
+				value = strings.EqualFold(vals[0], "true") || vals[0] == "1" || strings.EqualFold(vals[0], "on")
+			}
+			data[key] = value
+		}
+	}
+	raw, _ := json.Marshal(data)
+	return json.Unmarshal(raw, target)
+}
+
+type lunaRequest struct {
+	Name string `json:"name"`
+}
+
+func optionalTime(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	return &value
+}
+
+func (s *Server) listLunas(w http.ResponseWriter, _ *http.Request) {
+	lunas, err := s.store.ListLunas()
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	type item struct {
+		ID       string     `json:"id"`
+		Name     string     `json:"name"`
+		Version  string     `json:"version"`
+		OS       string     `json:"os"`
+		Arch     string     `json:"arch"`
+		Revoked  bool       `json:"revoked"`
+		Online   bool       `json:"online"`
+		LastSeen *time.Time `json:"last_seen,omitempty"`
+	}
+	out := make([]item, 0, len(lunas))
+	for _, l := range lunas {
+		out = append(out, item{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen)})
+	}
+	auth.JSON(w, http.StatusOK, out)
+}
+
+func installCommand(publicURL, token string) string {
+	return "curl -fsSL " + shellSafeURL(strings.TrimRight(publicURL, "/")+"/install.sh") + " | sh -s -- --token " + shellQuote(token)
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func shellSafeURL(value string) string {
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune(":/._~@%-", r) {
+			continue
+		}
+		return shellQuote(value)
+	}
+	return value
+}
+
+func (s *Server) createLuna(w http.ResponseWriter, r *http.Request) {
+	var req lunaRequest
+	if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	enrollment, err := s.store.CreateLuna(req.Name)
+	if err != nil {
+		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	auth.JSON(w, http.StatusCreated, map[string]any{"luna": enrollment.Luna, "token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token)})
+}
+
+func (s *Server) rotateLunaToken(w http.ResponseWriter, r *http.Request) {
+	lunaID := chi.URLParam(r, "luna_id")
+	if _, err := s.store.GetLuna(lunaID); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "Luna not found"})
+		return
+	}
+	enrollment, err := s.store.RotateLunaToken(lunaID)
+	if err != nil {
+		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	auth.JSON(w, http.StatusOK, map[string]any{"token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token)})
+}
+
+func (s *Server) revokeLuna(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "luna_id")
+	if _, err := s.store.GetLuna(id); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "Luna not found"})
+		return
+	}
+	if err := s.store.RevokeLuna(id); err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.broker.Disconnect(id)
+	auth.JSON(w, http.StatusOK, map[string]bool{"revoked": true})
+}
+
+func (s *Server) browseLuna(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "luna_id")
+	path := r.URL.Query().Get("path")
+	if !filepath.IsAbs(path) {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "path must be absolute"})
+		return
+	}
+	payload, _ := json.Marshal(protocol.PathRequest{Path: "."})
+	request := protocol.Request{MountPath: filepath.Clean(path), Permissions: map[string]bool{"read": true}, Payload: payload}
+	response, err := s.broker.Dispatch(r.Context(), id, "list_directory", request)
+	if err != nil {
+		auth.JSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if !response.OK {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": response.Code + ": " + response.Message})
+		return
+	}
+	var value any
+	_ = json.Unmarshal(response.Payload, &value)
+	auth.JSON(w, http.StatusOK, value)
+}
+
+type projectRequest struct {
+	Name string `json:"name"`
+}
+
+type projectSummary struct {
+	store.Project
+	MountCount int    `json:"mount_count"`
+	MCPURL     string `json:"mcp_url"`
+}
+
+func (s *Server) projectSummaries() ([]projectSummary, error) {
+	projects, err := s.store.ListProjects()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.store.DB().Query(`SELECT project_id, COUNT(*) FROM project_mounts GROUP BY project_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var id string
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, err
+		}
+		counts[id] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]projectSummary, 0, len(projects))
+	for _, project := range projects {
+		out = append(out, projectSummary{Project: project, MountCount: counts[project.ID], MCPURL: s.auth.ProjectResource(project.ID)})
+	}
+	return out, nil
+}
+
+func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request) {
+	projects, err := s.projectSummaries()
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, projects)
+}
+
+func (s *Server) overview(w http.ResponseWriter, _ *http.Request) {
+	lunas, err := s.store.ListLunas()
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	projects, err := s.store.ListProjects()
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var mountCount int
+	if err := s.store.DB().QueryRow(`SELECT COUNT(*) FROM project_mounts`).Scan(&mountCount); err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	type lunaItem struct {
+		ID       string     `json:"id"`
+		Name     string     `json:"name"`
+		Version  string     `json:"version"`
+		OS       string     `json:"os"`
+		Arch     string     `json:"arch"`
+		Revoked  bool       `json:"revoked"`
+		Online   bool       `json:"online"`
+		LastSeen *time.Time `json:"last_seen,omitempty"`
+	}
+	toLuna := func(l store.Luna) lunaItem {
+		return lunaItem{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen)}
+	}
+	sort.SliceStable(lunas, func(i, j int) bool { return lunas[i].LastSeen.After(lunas[j].LastSeen) })
+	recentLunas := make([]lunaItem, 0, len(lunas))
+	for _, luna := range lunas {
+		recentLunas = append(recentLunas, toLuna(luna))
+	}
+	type projectItem struct {
+		ID         string    `json:"id"`
+		Name       string    `json:"name"`
+		CreatedAt  time.Time `json:"created_at"`
+		MountCount int       `json:"mount_count"`
+		MCPURL     string    `json:"mcp_url"`
+	}
+	recentProjects := make([]projectItem, 0, len(projects))
+	for i, project := range projects {
+		mounts, listErr := s.store.ListMounts(project.ID)
+		if listErr != nil {
+			auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": listErr.Error()})
+			return
+		}
+		if i < 8 {
+			recentProjects = append(recentProjects, projectItem{ID: project.ID, Name: project.Name, CreatedAt: project.CreatedAt, MountCount: len(mounts), MCPURL: s.auth.ProjectResource(project.ID)})
+		}
+	}
+	online := 0
+	for _, luna := range recentLunas {
+		if luna.Online && !luna.Revoked {
+			online++
+		}
+	}
+	auth.JSON(w, http.StatusOK, map[string]any{
+		"metrics":         map[string]int{"luna_count": len(lunas), "online_luna_count": online, "project_count": len(projects), "mount_count": mountCount},
+		"recent_lunas":    recentLunas,
+		"recent_projects": recentProjects,
+	})
+}
+
+func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
+	var req projectRequest
+	if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	project, err := s.store.CreateProject(req.Name)
+	if err != nil {
+		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusCreated, project)
+}
+
+func (s *Server) renameProject(w http.ResponseWriter, r *http.Request) {
+	var req projectRequest
+	if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	projectID := chi.URLParam(r, "project_id")
+	if _, err := s.store.GetProject(projectID); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "project not found"})
+		return
+	}
+	if err := s.store.RenameProject(projectID, req.Name); err != nil {
+		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"updated": true})
+}
+
+func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "project_id")
+	if _, err := s.store.GetProject(id); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "project not found"})
+		return
+	}
+	_ = s.stopProjectProcesses(id)
+	_ = s.auth.RevokeResourceTokens(s.auth.ProjectResource(id))
+	if err := s.store.DeleteProject(id); err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) stopProjectProcesses(projectID string) error {
+	mounts, err := s.store.ListMounts(projectID)
+	if err != nil {
+		return err
+	}
+	for _, mount := range mounts {
+		// Ask the connected Luna for a fresh process list. The periodic hello
+		// snapshot can be up to one heartbeat old, which is not sufficient when
+		// deleting a project must stop every process immediately.
+		listPayload, _ := json.Marshal(protocol.ProcessOutputRequest{})
+		listResponse, dispatchErr := s.broker.Dispatch(context.Background(), mount.LunaID, "list_processes", protocol.Request{ProjectID: projectID, MountID: mount.ID, MountPath: mount.Path, Permissions: map[string]bool{"execute": true}, Payload: listPayload})
+		var processes []protocol.ProcessInfo
+		if dispatchErr == nil && listResponse.OK {
+			_ = json.Unmarshal(listResponse.Payload, &processes)
+		}
+		if len(processes) == 0 {
+			if hello, ok := s.broker.Status(mount.LunaID); ok {
+				processes = hello.Processes
+			}
+		}
+		for _, process := range processes {
+			if process.ProjectID != projectID || process.MountID != mount.ID || !process.Running {
+				continue
+			}
+			payload, _ := json.Marshal(protocol.StopProcessRequest{ProcessID: process.ID})
+			_, _ = s.broker.Dispatch(context.Background(), mount.LunaID, "stop_process", protocol.Request{ProjectID: projectID, MountID: mount.ID, MountPath: mount.Path, Permissions: map[string]bool{"execute": true}, Payload: payload})
+		}
+	}
+	return nil
+}
+
+func (s *Server) listMounts(w http.ResponseWriter, r *http.Request) {
+	projectID := chi.URLParam(r, "project_id")
+	if _, err := s.store.GetProject(projectID); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "project not found"})
+		return
+	}
+	mounts, err := s.store.ListMounts(projectID)
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, mounts)
+}
+
+type mountRequest struct {
+	LunaID    string `json:"luna_id"`
+	Path      string `json:"path"`
+	Read      bool   `json:"read"`
+	Write     bool   `json:"write"`
+	Execute   bool   `json:"execute"`
+	HTTPFetch bool   `json:"http_fetch"`
+}
+
+func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
+	var req mountRequest
+	if err := decodeBody(r, &req); err != nil || req.LunaID == "" || !filepath.IsAbs(req.Path) {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "luna_id and absolute path are required"})
+		return
+	}
+	projectID := chi.URLParam(r, "project_id")
+	if _, err := s.store.GetProject(projectID); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "project not found"})
+		return
+	}
+	if luna, err := s.store.GetLuna(req.LunaID); err != nil || luna.Revoked || !s.broker.Online(req.LunaID) {
+		auth.JSON(w, http.StatusBadGateway, map[string]string{"error": "Luna must be online to validate a mount"})
+		return
+	}
+	path := filepath.Clean(req.Path)
+	payload, _ := json.Marshal(protocol.PathRequest{Path: "."})
+	response, err := s.broker.Dispatch(r.Context(), req.LunaID, "list_directory", protocol.Request{ProjectID: projectID, MountPath: path, Permissions: map[string]bool{"read": true}, Payload: payload})
+	if err != nil || !response.OK {
+		message := "unable to validate path"
+		if err != nil {
+			message = err.Error()
+		} else {
+			message = response.Code + ": " + response.Message
+		}
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": message})
+		return
+	}
+	var validation struct {
+		CanonicalMountPath string `json:"canonical_mount_path"`
+	}
+	if json.Unmarshal(response.Payload, &validation) == nil && filepath.IsAbs(validation.CanonicalMountPath) {
+		path = filepath.Clean(validation.CanonicalMountPath)
+	}
+	mount, err := s.store.AddMount(projectID, req.LunaID, path, req.Read || (!req.Write && !req.Execute && !req.HTTPFetch), req.Write, req.Execute, req.HTTPFetch)
+	if err != nil {
+		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusCreated, mount)
+}
+
+func (s *Server) updateMount(w http.ResponseWriter, r *http.Request) {
+	var req mountRequest
+	if err := decodeBody(r, &req); err != nil {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	mount, err := s.store.GetMount(chi.URLParam(r, "mount_id"))
+	if err != nil || mount.ProjectID != chi.URLParam(r, "project_id") {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "mount not found"})
+		return
+	}
+	if err := s.store.UpdateMountPermissions(mount.ID, req.Read, req.Write, req.Execute, req.HTTPFetch); err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"updated": true})
+}
+
+func (s *Server) deleteMount(w http.ResponseWriter, r *http.Request) {
+	mount, err := s.store.GetMount(chi.URLParam(r, "mount_id"))
+	if err != nil || mount.ProjectID != chi.URLParam(r, "project_id") {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "mount not found"})
+		return
+	}
+	if err := s.store.DeleteMount(mount.ID); err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+var dashboardTemplate = template.Must(template.New("dashboard").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCPC Terra</title>
+<style>body{font-family:system-ui,sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;background:#f7f8fa;color:#18202a}header{display:flex;justify-content:space-between;align-items:center}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(20rem,1fr));gap:1rem}.card{background:#fff;border:1px solid #dde2e8;border-radius:12px;padding:1rem;box-shadow:0 2px 12px #0000000d}code{word-break:break-all}.online{color:#087443}.offline{color:#9b1c1c}input,button{font:inherit;padding:.55rem;margin:.25rem 0}button{background:#18202a;color:#fff;border:0;border-radius:6px;cursor:pointer}form{display:flex;gap:.4rem;flex-wrap:wrap}a{color:#1455b8}</style></head>
+<body><header><h1>MCPC Terra</h1><form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Sign out</button></form></header><main>
+<section class="card"><h2>Luna agents</h2><form method="post" action="/api/v1/lunas"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="name" placeholder="Luna name" required><button>Create enrollment</button></form>{{range .Lunas}}<p><a href="/lunas/{{.ID}}"><strong>{{.Name}}</strong></a> <span class="{{if .Online}}online{{else}}offline{{end}}">{{if .Online}}online{{else}}offline{{end}}</span><br><small>{{.ID}}</small></p>{{end}}</section>
+<section class="card"><h2>Projects</h2><form method="post" action="/api/v1/projects"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="name" placeholder="Project name" required><button>Create project</button></form>{{range .Projects}}<p><a href="/projects/{{.ID}}"><strong>{{.Name}}</strong></a><br><small>MCP: <code>{{$.PublicURL}}/mcp/{{.ID}}</code></small></p>{{end}}</section>
+</main></body></html>`))
+
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	lunas, _ := s.store.ListLunas()
+	projects, _ := s.store.ListProjects()
+	_ = dashboardTemplate.Execute(w, map[string]any{"CSRF": s.auth.CSRFToken(r), "Lunas": func() []map[string]any {
+		out := make([]map[string]any, 0, len(lunas))
+		for _, l := range lunas {
+			out = append(out, map[string]any{"ID": l.ID, "Name": l.Name, "Online": s.broker.Online(l.ID)})
+		}
+		return out
+	}(), "Projects": projects, "PublicURL": s.cfg.PublicURL})
+}
+
+var lunaTemplate = template.Must(template.New("luna").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Luna.Name}} · MCPC</title><style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;background:#f7f8fa}.card{background:#fff;border:1px solid #dde2e8;border-radius:12px;padding:1rem;margin:1rem 0}input,button{font:inherit;padding:.5rem;margin:.2rem}button{background:#18202a;color:#fff;border:0;border-radius:6px}.danger{color:#9b1c1c}code{word-break:break-all}</style></head><body><p><a href="/">← dashboard</a></p><h1>{{.Luna.Name}}</h1><p><code>{{.Luna.ID}}</code></p><section class="card"><h2>Status</h2><p>{{if .Online}}online{{else}}offline{{end}}{{if .Luna.Revoked}} · revoked{{end}}</p><p>Platform: {{.Luna.OS}}/{{.Luna.Arch}} · Version: {{.Luna.Version}}</p><p>Last seen: {{.Luna.LastSeen}}</p></section><section class="card"><h2>Browse local directory</h2><form method="get" action="/api/v1/lunas/{{.Luna.ID}}/browse"><input name="path" placeholder="/absolute/path" required><button type="submit">Browse</button></form><p><small>The Luna must be online. The API response lists entries and the canonical path.</small></p></section><section class="card"><h2>Enrollment</h2><form method="post" action="/api/v1/lunas/{{.Luna.ID}}/rotate-token"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Rotate one-time install token</button></form><p class="danger"><small>Rotating invalidates any unused token. The response contains the new install command.</small></p></section><section class="card"><h2>Danger zone</h2><form method="post" action="/api/v1/lunas/{{.Luna.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Revoke Luna</button></form><p class="danger"><small>Revocation disconnects the agent and blocks future connections.</small></p></section></body></html>`))
+
+var projectTemplate = template.Must(template.New("project").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Project.Name}} · MCPC</title><style>body{font-family:system-ui,sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;background:#f7f8fa}.card{background:#fff;border:1px solid #dde2e8;border-radius:12px;padding:1rem;margin:1rem 0}input,select,button{font:inherit;padding:.5rem;margin:.2rem}button{background:#18202a;color:#fff;border:0;border-radius:6px}code{word-break:break-all}.danger{color:#9b1c1c}</style></head><body><p><a href="/">← dashboard</a></p><h1>{{.Project.Name}}</h1><p>MCP endpoint: <code>{{.PublicURL}}/mcp/{{.Project.ID}}</code></p><section class="card"><h2>Project settings</h2><form method="post" action="/api/v1/projects/{{.Project.ID}}"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="name" value="{{.Project.Name}}" required><button type="submit">Rename project</button></form><form method="post" action="/api/v1/projects/{{.Project.ID}}/delete"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Delete project</button></form></section><section class="card"><h2>Add mount</h2><form method="post" action="/api/v1/projects/{{.Project.ID}}/mounts"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><select name="luna_id" required>{{range .Lunas}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select><input name="path" placeholder="/absolute/path" required><label><input type="checkbox" name="read" value="true" checked> read</label><label><input type="checkbox" name="write" value="true"> write</label><label><input type="checkbox" name="execute" value="true"> execute</label><label><input type="checkbox" name="http_fetch" value="true"> http</label><button>Add (Luna must be online)</button></form><p class="danger"><small>Execute grants arbitrary commands with the Luna user's full operating-system privileges.</small></p></section><section class="card"><h2>Mounts</h2>{{range .Mounts}}<div><p><strong>{{.LunaName}}:{{.Path}}</strong><br><small>{{.ID}}</small></p><form method="post" action="/api/v1/projects/{{$.Project.ID}}/mounts/{{.ID}}"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><label><input type="checkbox" name="read" value="true"{{if .CanRead}} checked{{end}}> read</label><label><input type="checkbox" name="write" value="true"{{if .CanWrite}} checked{{end}}> write</label><label><input type="checkbox" name="execute" value="true"{{if .CanExec}} checked{{end}}> execute</label><label><input type="checkbox" name="http_fetch" value="true"{{if .CanHTTP}} checked{{end}}> http</label><button type="submit">Save permissions</button></form><form method="post" action="/api/v1/projects/{{$.Project.ID}}/mounts/{{.ID}}/delete"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button type="submit">Remove mount</button></form></div>{{else}}<p>No mounts yet.</p>{{end}}</section></body></html>`))
+
+func (s *Server) lunaPage(w http.ResponseWriter, r *http.Request) {
+	luna, err := s.store.GetLuna(chi.URLParam(r, "luna_id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	_ = lunaTemplate.Execute(w, map[string]any{"Luna": luna, "Online": s.broker.Online(luna.ID), "CSRF": s.auth.CSRFToken(r)})
+}
+
+func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
+	project, err := s.store.GetProject(chi.URLParam(r, "project_id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	mounts, _ := s.store.ListMounts(project.ID)
+	lunas, _ := s.store.ListLunas()
+	_ = projectTemplate.Execute(w, map[string]any{"Project": project, "Mounts": mounts, "Lunas": lunas, "CSRF": s.auth.CSRFToken(r), "PublicURL": s.cfg.PublicURL})
+}

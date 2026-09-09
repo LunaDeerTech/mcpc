@@ -1,0 +1,66 @@
+export interface Luna {
+  id: string;
+  name: string;
+  version?: string;
+  os?: string;
+  arch?: string;
+  revoked: boolean;
+  online: boolean;
+  last_seen?: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export interface ProjectSummary extends Project {
+  mount_count: number;
+  mcp_url: string;
+}
+
+export interface Mount {
+  id: string;
+  project_id: string;
+  luna_id: string;
+  luna_name: string;
+  path: string;
+  read: boolean;
+  write: boolean;
+  execute: boolean;
+  http_fetch: boolean;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  directory: boolean;
+  size?: number;
+}
+
+export interface DirectoryResult {
+  path: string;
+  canonical_mount_path?: string;
+  entries: DirectoryEntry[];
+}
+
+export interface Overview {
+  metrics: {
+    luna_count: number;
+    online_luna_count: number;
+    project_count: number;
+    mount_count: number;
+  };
+  recent_lunas: Luna[];
+  recent_projects: ProjectSummary[];
+}
+
+export interface EnrollmentResult {
+  luna: Luna;
+  token: string;
+  install_command: string;
+}
+
+export interface SessionResult {
+  csrf_token: string;
+}

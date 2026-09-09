@@ -1,0 +1,653 @@
+<script setup lang="ts">
+import {
+  FolderKanban,
+  Plus,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+  FolderOpen,
+} from "lucide-vue-next";
+import { computed, ref, onMounted, onBeforeUnmount } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import {
+  APIError,
+  listProjects,
+  listMounts,
+  listLunas,
+  addMount,
+  updateMount,
+  deleteMount,
+  renameProject,
+  deleteProject,
+  browseLuna,
+} from "../api";
+import type { Mount, DirectoryResult } from "../types";
+import { usePageData } from "../composables/pageData";
+import {
+  initialPermissions,
+  hasPermission,
+  absolutePath,
+  platform,
+  lunaStatus,
+} from "../format";
+import PageHeader from "../components/PageHeader.vue";
+import RefreshButton from "../components/RefreshButton.vue";
+import LoadState from "../components/LoadState.vue";
+import EmptyState from "../components/EmptyState.vue";
+import ValueField from "../components/ValueField.vue";
+import StatusBadge from "../components/StatusBadge.vue";
+import AppModal from "../components/AppModal.vue";
+import AppSelect from "../components/AppSelect.vue";
+import NameForm from "../components/NameForm.vue";
+import PermissionFields from "../components/PermissionFields.vue";
+import PermissionChips from "../components/PermissionChips.vue";
+import DirectoryContents from "../components/DirectoryContents.vue";
+import { useToast } from "../composables/toast";
+const route = useRoute(),
+  router = useRouter(),
+  { show } = useToast();
+const id = computed(() => String(route.params.id));
+const { data, loading, error, updated, refresh } = usePageData(async () => {
+  const [projects, mounts, lunas] = await Promise.all([
+    listProjects(),
+    listMounts(id.value),
+    listLunas(),
+  ]);
+  const project = projects.find((p) => p.id === id.value);
+  if (!project) throw new APIError("项目不存在", "NOT_FOUND", 404);
+  return { project, mounts, lunas };
+}, id);
+const online = computed(
+    () => data.value?.lunas.filter((l) => l.online && !l.revoked) || [],
+  ),
+  options = computed(() =>
+    online.value.map((l) => ({
+      value: l.id,
+      label: `${l.name} · ${platform(l)}`,
+    })),
+  );
+const onlineMount = (m: Mount) =>
+  Boolean(
+    data.value?.lunas.some((l) => l.id === m.luna_id && l.online && !l.revoked),
+  );
+const statusMount = (m: Mount) => {
+  const l = data.value?.lunas.find((l) => l.id === m.luna_id);
+  return l ? lunaStatus(l) : { label: "设备不可用", tone: "neutral" as const };
+};
+const executeCount = computed(
+  () => data.value?.mounts.filter((m) => m.execute).length || 0,
+);
+const addOpen = ref(false),
+  lunaID = ref(""),
+  path = ref(""),
+  permissions = ref(initialPermissions()),
+  pathError = ref(""),
+  addError = ref(""),
+  saving = ref(false);
+const selected = computed(() =>
+  online.value.find((l) => l.id === lunaID.value),
+);
+function openAdd() {
+  lunaID.value = online.value[0]?.id || "";
+  path.value = "";
+  permissions.value = initialPermissions();
+  pathError.value = "";
+  addError.value = "";
+  addOpen.value = true;
+}
+async function submitAdd() {
+  if (saving.value) return;
+  pathError.value = "";
+  addError.value = "";
+  if (!selected.value) {
+    addError.value = "请选择在线 Luna。";
+    return;
+  }
+  if (!absolutePath(path.value, selected.value.os)) {
+    pathError.value = "请输入设备上的绝对路径。";
+    return;
+  }
+  if (!hasPermission(permissions.value)) {
+    addError.value = "请至少选择一项访问权限。";
+    return;
+  }
+  saving.value = true;
+  try {
+    await addMount(id.value, {
+      luna_id: lunaID.value,
+      path: path.value.trim(),
+      ...permissions.value,
+    });
+    addOpen.value = false;
+    show("挂载已添加", "success");
+    await refresh();
+  } catch (cause) {
+    addError.value =
+      cause instanceof Error ? cause.message : "添加挂载失败，请重试。";
+  } finally {
+    saving.value = false;
+  }
+}
+const editMount = ref<Mount | null>(null),
+  editPermissions = ref(initialPermissions()),
+  editError = ref(""),
+  editBusy = ref(false),
+  removeOpen = ref(false);
+const editChanged = computed(
+  () =>
+    editMount.value &&
+    (["read", "write", "execute", "http_fetch"] as const).some(
+      (k) => editPermissions.value[k] !== editMount.value![k],
+    ),
+);
+function openEdit(m: Mount) {
+  editMount.value = m;
+  editPermissions.value = {
+    read: m.read,
+    write: m.write,
+    execute: m.execute,
+    http_fetch: m.http_fetch,
+  };
+  editError.value = "";
+  removeOpen.value = false;
+}
+async function saveEdit() {
+  if (!editMount.value || editBusy.value || !editChanged.value) return;
+  editBusy.value = true;
+  editError.value = "";
+  try {
+    await updateMount(id.value, editMount.value.id, editPermissions.value);
+    editMount.value = null;
+    show("权限已保存", "success");
+    await refresh();
+  } catch (cause) {
+    editError.value =
+      cause instanceof Error ? cause.message : "保存失败，请重试。";
+  } finally {
+    editBusy.value = false;
+  }
+}
+async function remove() {
+  if (!editMount.value || editBusy.value) return;
+  editBusy.value = true;
+  editError.value = "";
+  try {
+    await deleteMount(id.value, editMount.value.id);
+    removeOpen.value = false;
+    editMount.value = null;
+    show("挂载已移除", "success");
+    await refresh();
+  } catch (cause) {
+    editError.value =
+      cause instanceof Error ? cause.message : "移除失败，请重试。";
+  } finally {
+    editBusy.value = false;
+  }
+}
+const renameOpen = ref(false),
+  name = ref(""),
+  renameError = ref(""),
+  deleteOpen = ref(false),
+  deleteError = ref(""),
+  menu = ref<HTMLDetailsElement>();
+function closeMenu() {
+  if (menu.value) menu.value.open = false;
+}
+function outside(e: MouseEvent) {
+  if (menu.value && !menu.value.contains(e.target as Node)) closeMenu();
+}
+onMounted(() => document.addEventListener("click", outside));
+onBeforeUnmount(() => document.removeEventListener("click", outside));
+async function rename() {
+  if (saving.value || !name.value.trim()) return;
+  saving.value = true;
+  renameError.value = "";
+  try {
+    await renameProject(id.value, name.value.trim());
+    renameOpen.value = false;
+    show("项目名称已更新", "success");
+    await refresh();
+  } catch (cause) {
+    renameError.value =
+      cause instanceof Error ? cause.message : "重命名失败，请重试。";
+  } finally {
+    saving.value = false;
+  }
+}
+async function destroy() {
+  if (saving.value) return;
+  saving.value = true;
+  deleteError.value = "";
+  try {
+    await deleteProject(id.value);
+    await router.push("/projects");
+  } catch (cause) {
+    deleteError.value =
+      cause instanceof Error ? cause.message : "删除失败，请重试。";
+  } finally {
+    saving.value = false;
+  }
+}
+const browseMount = ref<Mount | null>(null),
+  result = ref<DirectoryResult | null>(null),
+  browseError = ref(""),
+  browseBusy = ref(false);
+let browseVersion = 0;
+async function browse(m: Mount) {
+  browseMount.value = m;
+  result.value = null;
+  browseError.value = "";
+  browseBusy.value = true;
+  const version = ++browseVersion;
+  try {
+    const value = await browseLuna(m.luna_id, m.path);
+    if (version === browseVersion) result.value = value;
+  } catch (cause) {
+    if (version === browseVersion)
+      browseError.value =
+        cause instanceof Error ? cause.message : "无法读取目录，请重试。";
+  } finally {
+    if (version === browseVersion) browseBusy.value = false;
+  }
+}
+function closeBrowse() {
+  browseVersion++;
+  browseMount.value = null;
+  result.value = null;
+  browseBusy.value = false;
+}
+</script>
+<template>
+  <div class="page-stack">
+    <PageHeader
+      :title="data?.project.name || '项目详情'"
+      back="/projects"
+      back-label="项目"
+      ><template #icon
+        ><span class="resource-icon purple"
+          ><FolderKanban :size="22" /></span></template
+      ><template v-if="data" #subtitle
+        ><ValueField :value="id" label="ID" compact /></template
+      ><RefreshButton :loading="loading" @click="refresh()" />
+      <details
+        v-if="data"
+        ref="menu"
+        class="action-menu"
+        @keydown.esc.stop="closeMenu"
+      >
+        <summary class="button secondary" aria-label="更多项目操作">
+          <MoreHorizontal :size="18" />更多
+        </summary>
+        <div class="menu-popover">
+          <button
+            @click="
+              closeMenu();
+              name = data.project.name;
+              renameError = '';
+              renameOpen = true;
+            "
+          >
+            <Pencil :size="16" />重命名</button
+          ><button
+            class="danger-text"
+            @click="
+              closeMenu();
+              deleteError = '';
+              deleteOpen = true;
+            "
+          >
+            <Trash2 :size="16" />删除项目
+          </button>
+        </div>
+      </details></PageHeader
+    >
+    <LoadState
+      :loading="loading"
+      :error="error"
+      :has-data="Boolean(data)"
+      :updated="updated"
+      @retry="refresh()"
+    />
+    <template v-if="data"
+      ><section class="endpoint-panel">
+        <h2>项目 MCP 地址</h2>
+        <ValueField :value="data.project.mcp_url" label="地址" />
+      </section>
+      <section class="panel">
+        <header class="panel-heading">
+          <h2>
+            挂载目录 <span class="muted">· {{ data.mounts.length }}</span>
+          </h2>
+          <button class="button primary" @click="openAdd">
+            <Plus :size="17" />添加挂载
+          </button>
+        </header>
+        <div v-if="data.mounts.length" class="table-wrap">
+          <table class="data-table responsive-table mounts-table">
+            <thead>
+              <tr>
+                <th>目录与设备</th>
+                <th>连接状态</th>
+                <th>访问权限</th>
+                <th><span class="sr-only">操作</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="mount in data.mounts" :key="mount.id">
+                <td class="name-cell">
+                  <ValueField :value="mount.path" label="路径" /><RouterLink
+                    class="text-link"
+                    :to="`/lunas/${mount.luna_id}`"
+                    >{{ mount.luna_name }}</RouterLink
+                  >
+                  <details class="mount-diagnostics">
+                    <summary>挂载信息</summary>
+                    <p>
+                      添加时已验证<span v-if="mount.path === '/'">
+                        · 根目录</span
+                      >
+                    </p>
+                    <ValueField :value="mount.id" label="ID" compact />
+                  </details>
+                </td>
+                <td class="status-cell">
+                  <StatusBadge v-bind="statusMount(mount)" />
+                </td>
+                <td class="permissions-cell">
+                  <PermissionChips :permissions="mount" />
+                </td>
+                <td class="action-cell">
+                  <div class="row-actions">
+                    <button
+                      class="button secondary small"
+                      :disabled="!onlineMount(mount)"
+                      :title="
+                        !onlineMount(mount)
+                          ? '设备未在线，暂时无法查看内容'
+                          : undefined
+                      "
+                      @click="browse(mount)"
+                    >
+                      <FolderOpen :size="15" />查看内容</button
+                    ><button
+                      class="button secondary small"
+                      @click="openEdit(mount)"
+                    >
+                      权限
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <EmptyState
+          v-else
+          title="添加第一个目录"
+          :description="
+            online.length
+              ? '为项目连接一个 Luna 上的目录，设置需要开放的权限。'
+              : '目前没有在线 Luna，请先连接设备。'
+          "
+          ><button v-if="online.length" class="button primary" @click="openAdd">
+            添加挂载</button
+          ><RouterLink v-else class="button primary" to="/lunas"
+            >前往 Luna</RouterLink
+          ></EmptyState
+        >
+      </section>
+      <p v-if="executeCount" class="inline-warning">
+        有
+        {{
+          executeCount
+        }}
+        个挂载允许执行命令。请仅将此项目地址提供给可信客户端。
+      </p></template
+    >
+    <AppModal
+      :open="addOpen"
+      title="添加目录挂载"
+      wide
+      :busy="saving"
+      @close="addOpen = false"
+      ><form id="add-mount" class="modal-form" @submit.prevent="submitAdd">
+        <AppSelect
+          v-model="lunaID"
+          label="Luna 设备"
+          :options="options"
+          placeholder="没有可用的在线 Luna"
+          :disabled="saving"
+        />
+        <p v-if="!online.length" class="notice">
+          需要一台在线 Luna 才能验证目录。<RouterLink
+            class="text-link"
+            to="/lunas"
+            >前往设备页</RouterLink
+          >
+        </p>
+        <div class="field">
+          <label for="mount-path">绝对路径</label
+          ><input
+            id="mount-path"
+            v-model="path"
+            :placeholder="
+              selected?.os === 'linux'
+                ? '/home/user/projects'
+                : '/Users/your-name/Projects'
+            "
+            :disabled="saving || !online.length"
+            :aria-invalid="Boolean(pathError)"
+            aria-describedby="mount-path-error"
+          />
+          <p
+            v-if="pathError"
+            id="mount-path-error"
+            class="form-error"
+            role="alert"
+          >
+            {{ pathError }}
+          </p>
+        </div>
+        <PermissionFields
+          v-model="permissions"
+          :disabled="saving || !online.length"
+        />
+        <p v-if="!hasPermission(permissions)" class="inline-warning">
+          请至少选择一项访问权限。
+        </p>
+        <p v-if="addError" class="form-error" role="alert">{{ addError }}</p>
+      </form>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="saving"
+            @click="addOpen = false"
+          >
+            取消</button
+          ><button
+            class="button primary"
+            type="submit"
+            form="add-mount"
+            :disabled="
+              saving ||
+              !online.length ||
+              !path.trim() ||
+              !hasPermission(permissions)
+            "
+          >
+            {{ saving ? "验证并添加中…" : "验证并添加" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="Boolean(editMount) && !removeOpen"
+      title="管理挂载权限"
+      wide
+      :busy="editBusy"
+      @close="editMount = null"
+      ><div v-if="editMount" class="stack">
+        <div class="mount-context">
+          <strong>{{ editMount.luna_name }}</strong
+          ><ValueField :value="editMount.path" label="路径" />
+          <details>
+            <summary>挂载 ID</summary>
+            <ValueField :value="editMount.id" label="ID" />
+          </details>
+        </div>
+        <PermissionFields v-model="editPermissions" :disabled="editBusy" />
+        <p v-if="!hasPermission(editPermissions)" class="notice">
+          此挂载当前不允许任何操作。
+        </p>
+        <p v-if="editError" class="form-error" role="alert">{{ editError }}</p>
+        <div class="danger-zone">
+          <div>
+            <strong>移除挂载</strong>
+            <p>从项目中移除此关联，不会删除磁盘目录。</p>
+          </div>
+          <button
+            class="button danger small"
+            :disabled="editBusy"
+            @click="
+              editError = '';
+              removeOpen = true;
+            "
+          >
+            移除挂载
+          </button>
+        </div>
+      </div>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="editBusy"
+            @click="editMount = null"
+          >
+            取消</button
+          ><button
+            class="button primary"
+            :disabled="editBusy || !editChanged"
+            @click="saveEdit"
+          >
+            {{ editBusy ? "保存中…" : "保存权限" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="removeOpen"
+      title="移除挂载"
+      :busy="editBusy"
+      @close="removeOpen = false"
+      ><p>将从当前项目中移除此目录关联，不会删除电脑上的文件。</p>
+      <ValueField v-if="editMount" :value="editMount.path" label="路径" />
+      <p v-if="editError" class="form-error" role="alert">{{ editError }}</p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="editBusy"
+            @click="removeOpen = false"
+          >
+            返回权限设置</button
+          ><button class="button danger" :disabled="editBusy" @click="remove">
+            {{ editBusy ? "移除中…" : "确认移除" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="Boolean(browseMount)"
+      title="查看挂载目录内容"
+      wide
+      @close="closeBrowse"
+      ><div v-if="browseMount" class="stack">
+        <p class="muted">Luna · {{ browseMount.luna_name }}</p>
+        <ValueField v-if="!result" :value="browseMount.path" label="路径" />
+        <div v-if="browseBusy" class="loading-panel compact" role="status">
+          <span class="spinner" />正在读取目录…
+        </div>
+        <p v-if="browseError" class="form-error" role="alert">
+          {{ browseError }}
+        </p>
+        <DirectoryContents v-if="result" :result="result" />
+      </div>
+      <template #footer
+        ><div class="modal-actions">
+          <button class="button secondary" @click="closeBrowse">关闭</button
+          ><button
+            class="button primary"
+            :disabled="browseBusy || !browseMount || !onlineMount(browseMount)"
+            @click="browseMount && browse(browseMount)"
+          >
+            {{ browseBusy ? "读取中…" : "刷新内容" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="renameOpen"
+      title="重命名项目"
+      :busy="saving"
+      @close="renameOpen = false"
+      ><NameForm
+        id="rename-project"
+        v-model="name"
+        label="项目名称"
+        :maxlength="100"
+        :busy="saving"
+        :error="renameError"
+        @submit="rename"
+        ><small>重命名不会改变项目 MCP 地址。</small></NameForm
+      ><template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="saving"
+            @click="renameOpen = false"
+          >
+            取消</button
+          ><button
+            class="button primary"
+            type="submit"
+            form="rename-project"
+            :disabled="
+              saving || !name.trim() || name.trim() === data?.project.name
+            "
+          >
+            {{ saving ? "保存中…" : "保存名称" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="deleteOpen"
+      title="删除项目"
+      :busy="saving"
+      @close="deleteOpen = false"
+      ><p class="delete-target">{{ data?.project.name }}</p>
+      <p>
+        删除后，项目的 OAuth token 会立即失效，在线 Luna
+        上仍运行的托管进程也会被停止。此操作不可撤销。
+      </p>
+      <p v-if="deleteError" class="form-error" role="alert">
+        {{ deleteError }}
+      </p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="saving"
+            @click="deleteOpen = false"
+          >
+            取消</button
+          ><button class="button danger" :disabled="saving" @click="destroy">
+            {{ saving ? "删除中…" : "删除项目" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+  </div>
+</template>

@@ -168,6 +168,9 @@ func TestResourceSummariesNormalizeAddressesAndZeroTimes(t *testing.T) {
 	if _, present := lunas[0]["last_seen"]; present {
 		t.Fatalf("zero last_seen must be omitted, response: %s", lunasResponse.Body.String())
 	}
+	if got, want := lunas[0]["update_command"], "curl -fsSL http://127.0.0.1:18180/install.sh | sh"; got != want {
+		t.Fatalf("unexpected Luna update command: got %v want %v", got, want)
+	}
 
 	projectsResponse := request("/api/v1/projects")
 	if projectsResponse.Code != http.StatusOK {

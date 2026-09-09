@@ -111,6 +111,18 @@ details > summary:focus-visible {
 .text-link:hover {
   text-decoration: underline;
 }
+.text-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #175cd3;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.text-button:hover {
+  text-decoration: underline;
+}
 .sr-only {
   position: absolute !important;
   width: 1px;
@@ -959,6 +971,12 @@ select:disabled {
   margin: 0;
   overflow-wrap: anywhere;
   font-weight: 500;
+}
+.version-value {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 .device-info dd small {
   display: block;

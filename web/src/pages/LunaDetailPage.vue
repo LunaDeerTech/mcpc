@@ -30,6 +30,7 @@ import DirectoryContents from "../components/DirectoryContents.vue";
 import AppModal from "../components/AppModal.vue";
 import NameForm from "../components/NameForm.vue";
 import EnrollmentModal from "../components/EnrollmentModal.vue";
+import CopyButton from "../components/CopyButton.vue";
 import { useToast } from "../composables/toast";
 const route = useRoute(),
   router = useRouter(),
@@ -95,11 +96,17 @@ const path = ref(""),
   directory = ref<DirectoryResult | null>(null),
   browseLoading = ref(false),
   browseError = ref(""),
+  updateOpen = ref(false),
   rotateOpen = ref(false),
   revokeOpen = ref(false),
   actionLoading = ref(false),
   actionError = ref(""),
   token = ref<{ token: string; install_command: string } | null>(null);
+const updateCommand = computed(() => {
+  if (luna.value?.update_command) return luna.value.update_command;
+  const url = new URL("/install.sh", window.location.origin).toString();
+  return `curl -fsSL ${url} | sh`;
+});
 let request = 0;
 async function browse() {
   if (!luna.value || browseLoading.value) return;
@@ -206,7 +213,18 @@ async function action(kind: "rotate" | "revoke") {
           </div>
           <div>
             <dt>客户端版本</dt>
-            <dd>{{ luna.version || "未上报" }}</dd>
+            <dd class="version-value">
+              <span>{{ luna.version || "未上报" }}</span>
+              <button
+                class="text-button"
+                type="button"
+                aria-haspopup="dialog"
+                aria-label="更新 Luna 客户端"
+                @click="updateOpen = true"
+              >
+                更新
+              </button>
+            </dd>
           </div>
           <div>
             <dt>最近心跳</dt>
@@ -310,6 +328,39 @@ async function action(kind: "rotate" | "revoke") {
           </button>
         </div>
       </section></template
+    >
+    <AppModal
+      :open="updateOpen"
+      :title="`更新 Luna 客户端 · ${luna?.name || ''}`"
+      wide
+      @close="updateOpen = false"
+      ><div class="stack">
+        <p>
+          在目标 Mac 或 Linux 设备的终端运行以下命令。更新会保留现有 Luna
+          身份，不需要重新注册。
+        </p>
+        <div class="command-block">
+          <div class="command-heading">
+            <strong>更新命令</strong
+            ><CopyButton
+              :value="updateCommand"
+              label="复制命令"
+              @copied="show('更新命令已复制', 'success')"
+            />
+          </div>
+          <code tabindex="0">{{ updateCommand }}</code>
+        </div>
+        <p class="muted">
+          命令会下载当前平台的最新 Luna 客户端并重启对应的用户级服务。
+        </p>
+      </div>
+      <template #footer
+        ><div class="modal-actions">
+          <button class="button primary" @click="updateOpen = false">
+            完成
+          </button>
+        </div></template
+      ></AppModal
     >
     <AppModal
       :open="rotateOpen"

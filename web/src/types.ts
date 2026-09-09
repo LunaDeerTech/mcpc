@@ -7,6 +7,7 @@ export interface Luna {
   revoked: boolean;
   online: boolean;
   last_seen?: string;
+  update_command?: string;
 }
 
 export interface Project {

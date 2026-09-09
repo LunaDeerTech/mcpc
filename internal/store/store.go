@@ -451,7 +451,7 @@ func (s *Store) ListMounts(projectID string) ([]Mount, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Mount
+	out := make([]Mount, 0)
 	for rows.Next() {
 		var m Mount
 		var r, w, x, h int

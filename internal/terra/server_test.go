@@ -38,6 +38,13 @@ func TestEmbeddedFrontendAndOverview(t *testing.T) {
 	if len(cookies) != 1 {
 		t.Fatalf("expected session cookie, got %d", len(cookies))
 	}
+	emptyMounts := httptest.NewRecorder()
+	emptyMountsReq := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+project.ID+"/mounts", nil)
+	emptyMountsReq.AddCookie(cookies[0])
+	server.Handler().ServeHTTP(emptyMounts, emptyMountsReq)
+	if emptyMounts.Code != http.StatusOK || strings.TrimSpace(emptyMounts.Body.String()) != "[]" {
+		t.Fatalf("empty project mounts should be an empty JSON array: %d %s", emptyMounts.Code, emptyMounts.Body.String())
+	}
 	var loginPayload struct {
 		CSRF string `json:"csrf_token"`
 	}

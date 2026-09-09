@@ -9,14 +9,14 @@ Model Context Protocol endpoint while Luna keeps the connection outbound.
 Build both binaries:
 
 ```sh
-make build VERSION=0.1.0
+make build VERSION=0.1.1
 ```
 
 To serve local macOS/Linux installer downloads as well, build the four Luna
 artifacts and their checksum manifest:
 
 ```sh
-make build-luna VERSION=0.1.0
+make build-luna VERSION=0.1.1
 ```
 
 Run terra locally:
@@ -37,7 +37,7 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses the fixed published `0.1.0` image and only requires
+The GHCR Compose file uses the fixed published `0.1.1` image and only requires
 `MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
 so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 port `8080` to the container's plain HTTP port 8080 and persists the SQLite
@@ -83,11 +83,11 @@ and write packages.
 Create and push a release tag from a clean checkout:
 
 ```sh
-git tag -a v0.1.0 -m "Release v0.1.0"
+git tag -a v0.1.1 -m "Release v0.1.1"
 git push origin main --follow-tags
 ```
 
-The workflow publishes `ghcr.io/<owner>/<repository>` with `0.1.0`, `0.1`,
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.1.1`, `0.1`,
 and `latest` tags. GitHub may keep a newly published package private until its
 package visibility is changed in the repository's Packages settings. The
 workflow also supports manual dispatch with a version input for retrying a
@@ -120,7 +120,8 @@ The project list retains its existing array shape and project fields, with
 `mount_count` and `mcp_url` added to each entry. Clients should use the returned
 canonical URL rather than reconstructing it from the browser host. Luna responses
 omit `last_seen` until the device has connected; the console also tolerates legacy
-zero timestamps.
+zero timestamps. Collection endpoints return JSON arrays, including `[]` when
+there are no resources; clients do not need a separate `null` case.
 
 The authorization page receives validated client, project, resource and normalized
 scope information from Terra. Display names supplied in query parameters are not

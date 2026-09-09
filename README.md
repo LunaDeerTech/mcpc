@@ -28,18 +28,30 @@ MCPC_DATA_PATH=./data/mcpc.db \
 ./bin/mcpc-terra
 ```
 
-For deployment, copy `deploy/.env.example` to `.env` and run:
+For deployment with the published GHCR image, copy `deploy/.env.example` to
+`.env` and pull the image before starting the service:
 
 ```sh
-docker compose -f deploy/docker-compose.yml up -d --build
+docker login ghcr.io
+docker compose -f deploy/docker-compose.ghcr.yml pull
+docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The Compose file contains only the `mcpc-terra` service. It maps
+The GHCR Compose file uses `MCPC_IMAGE` (defaulting to the published `0.1.0`
+image) and contains only the `mcpc-terra` service. The repository package is
+private, so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 `${MCPC_PORT:-8080}` to the container's plain HTTP port 8080 and persists the
 SQLite database in the `mcpc-data` volume. MCPC does not install or manage
 Caddy, Nginx, Traefik, certificates, DNS, or HTTPS. Configure your own public
 domain and reverse proxy; it must forward ordinary HTTP, Streamable HTTP
 streaming responses, and WebSocket `Upgrade` connections to terra unchanged.
+
+For local development and Dockerfile debugging, keep using the original
+source-build Compose file:
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+```
 
 The web console is available at `/login` and uses the single administrator
 password configured through `MCPC_ADMIN_PASSWORD` (there is no username

@@ -77,7 +77,9 @@ git push origin main --follow-tags
 
 The workflow publishes `ghcr.io/<owner>/<repository>` with `0.1.0`, `0.1`,
 and `latest` tags. GitHub may keep a newly published package private until its
-package visibility is changed in the repository's Packages settings.
+package visibility is changed in the repository's Packages settings. The
+workflow also supports manual dispatch with a version input for retrying a
+release when needed.
 
 ## Public MCP/OAuth endpoints
 

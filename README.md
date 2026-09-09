@@ -61,6 +61,24 @@ It installs a user-level launchd service on macOS or a systemd user service on
 Linux. Re-running it without a token upgrades the binary while keeping the
 device identity and Luna ID.
 
+## Publish the container image
+
+The GitHub Actions workflow publishes the Terra image to GitHub Container
+Registry whenever a semantic-version tag is pushed. It uses the repository's
+`GITHUB_TOKEN`, so the repository Actions settings must allow workflows to read
+and write packages.
+
+Create and push a release tag from a clean checkout:
+
+```sh
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin main --follow-tags
+```
+
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.1.0`, `0.1`,
+and `latest` tags. GitHub may keep a newly published package private until its
+package visibility is changed in the repository's Packages settings.
+
 ## Public MCP/OAuth endpoints
 
 - `/mcp/{project_id}` — stateless Streamable HTTP MCP endpoint.

@@ -7,6 +7,7 @@ package websocket
 
 import (
 	"context"
+	"net"
 	"net/http"
 
 	nhooyr "nhooyr.io/websocket"
@@ -31,4 +32,8 @@ func Accept(w http.ResponseWriter, r *http.Request, opts *AcceptOptions) (*Conn,
 
 func Dial(ctx context.Context, urlStr string, opts *DialOptions) (*Conn, *http.Response, error) {
 	return nhooyr.Dial(ctx, urlStr, opts)
+}
+
+func NetConn(ctx context.Context, c *Conn, msgType MessageType) net.Conn {
+	return nhooyr.NetConn(ctx, c, msgType)
 }

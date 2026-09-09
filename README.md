@@ -102,6 +102,31 @@ release when needed.
 - `/.well-known/oauth-authorization-server` — OAuth discovery.
 - `/oauth/authorize`, `/oauth/token`, `/oauth/register`, `/oauth/revoke` — PKCE S256 OAuth endpoints.
 - `/agent/v1/enroll`, `/agent/v1/challenge`, `/agent/v1/connect` — Luna enrollment and reverse channel.
+- `/agent/v1/tunnel-stream` — one-use Luna data channel used by public tunnels.
+- `/tunnel/{secret}/...` — bearer-capability public URL for an active tunnel.
+
+### Public tunnels
+
+Projects can grant a mount the `tunnel` permission and OAuth clients can request the
+`tunnels.manage` scope. The MCP tools `create_tunnel`, `list_tunnels`, and
+`close_tunnel` expose only processes that were started through MCPC and are still
+known to Luna as managed processes; callers cannot provide an arbitrary Luna port.
+`create_tunnel` returns a high-entropy bearer URL under `/tunnel/{secret}/`. The
+default lifetime is one hour and the maximum is 24 hours. Treat that URL as a
+secret: anyone who has it can reach the proxied application until the tunnel is
+closed, expires, its managed process is stopped, the mount is removed or loses
+`tunnel` permission, or the Luna is revoked. A temporarily offline Luna yields HTTP
+503 and the same URL becomes usable again when that Luna reconnects while the
+managed process is still running.
+
+Tunnel traffic uses a dedicated outbound Luna WebSocket per upstream connection,
+separate from the MCP/control channel. Terra strips its own session cookie and CSRF
+header, sanitizes forwarded headers, preserves application `Authorization` and
+`Origin`, rewrites root-relative redirects and cookie paths to the tunnel prefix,
+and supports ordinary HTTP streaming and WebSocket upgrades. Tunnel URLs are
+path-based, so applications that hard-code origin-root asset or API URLs may require
+base-path configuration. See `docs/reverse-proxy.md` for deployment requirements and
+path-mode limitations.
 
 The server uses SQLite with WAL and foreign keys. Create a consistent online
 backup with:

@@ -8,6 +8,7 @@ import type {
   Overview,
   Project,
   SessionResult,
+  Tunnel,
 } from "./types";
 
 export class APIError extends Error {
@@ -173,6 +174,12 @@ export const updateMount = (
   });
 export const deleteMount = (projectId: string, mountId: string) =>
   api<{ deleted: boolean }>(`/api/v1/projects/${projectId}/mounts/${mountId}`, {
+    method: "DELETE",
+  });
+export const listTunnels = (projectId: string) =>
+  api<Tunnel[]>(`/api/v1/projects/${projectId}/tunnels`);
+export const closeTunnel = (projectId: string, tunnelId: string) =>
+  api<{ closed: boolean }>(`/api/v1/projects/${projectId}/tunnels/${tunnelId}`, {
     method: "DELETE",
   });
 

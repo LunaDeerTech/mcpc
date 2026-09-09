@@ -53,6 +53,22 @@ type Mount struct {
 	CanWrite    bool   `json:"write"`
 	CanExec     bool   `json:"execute"`
 	CanHTTP     bool   `json:"http_fetch"`
+	CanTunnel   bool   `json:"tunnel"`
+}
+
+type Tunnel struct {
+	ID             string     `json:"id"`
+	Secret         string     `json:"-"`
+	ProjectID      string     `json:"project_id"`
+	MountID        string     `json:"mount_id"`
+	LunaID         string     `json:"luna_id"`
+	ProcessID      string     `json:"process_id"`
+	TargetPort     int        `json:"target_port"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+	ClosedAt       *time.Time `json:"closed_at,omitempty"`
+	LastAccessedAt *time.Time `json:"last_accessed_at,omitempty"`
+	RequestCount   int64      `json:"request_count"`
 }
 
 type Enrollment struct {
@@ -85,6 +101,10 @@ func Open(path string) (*Store, error) {
 	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.migrateTunnelSecret(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -145,6 +165,7 @@ CREATE TABLE IF NOT EXISTS project_mounts (
   can_write INTEGER NOT NULL DEFAULT 0,
   can_exec INTEGER NOT NULL DEFAULT 0,
   can_http INTEGER NOT NULL DEFAULT 0,
+  can_tunnel INTEGER NOT NULL DEFAULT 0,
   UNIQUE(project_id, luna_id, path)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS project_mounts_canonical_unique ON project_mounts(project_id, luna_id, lower(path));
@@ -197,6 +218,22 @@ CREATE TABLE IF NOT EXISTS audit_events (
   bytes INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS audit_events_created_idx ON audit_events(created_at);
+CREATE TABLE IF NOT EXISTS tunnels (
+  id TEXT PRIMARY KEY,
+  secret_hash TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  mount_id TEXT NOT NULL REFERENCES project_mounts(id) ON DELETE CASCADE,
+  luna_id TEXT NOT NULL REFERENCES lunas(id) ON DELETE CASCADE,
+  process_id TEXT NOT NULL,
+  target_port INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  closed_at TEXT NOT NULL DEFAULT '',
+  last_accessed_at TEXT NOT NULL DEFAULT '',
+  request_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS tunnels_project_idx ON tunnels(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DESC);
 `)
 	if err != nil {
 		return err
@@ -204,7 +241,39 @@ CREATE INDEX IF NOT EXISTS audit_events_created_idx ON audit_events(created_at);
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(1,?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
-	return s.migrateMountMetadata()
+	if err := s.migrateMountMetadata(); err != nil {
+		return err
+	}
+	return s.migrateTunnelPermission()
+}
+
+func (s *Store) migrateTunnelPermission() error {
+	rows, err := s.db.Query(`PRAGMA table_info(project_mounts)`)
+	if err != nil {
+		return err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !columns["can_tunnel"] {
+		if _, err := s.db.Exec(`ALTER TABLE project_mounts ADD COLUMN can_tunnel INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(3,?)`, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func (s *Store) migrateMountMetadata() error {
@@ -568,10 +637,11 @@ func normalizeMountMetadata(path, alias, description string) (string, string, er
 }
 
 func (s *Store) AddMount(projectID, lunaID, path string, canRead, canWrite, canExec, canHTTP bool) (*Mount, error) {
-	return s.AddMountWithMetadata(projectID, lunaID, path, "", "", canRead, canWrite, canExec, canHTTP)
+	return s.AddMountWithMetadata(projectID, lunaID, path, "", "", canRead, canWrite, canExec, canHTTP, false)
 }
 
-func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description string, canRead, canWrite, canExec, canHTTP bool) (*Mount, error) {
+func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description string, canRead, canWrite, canExec, canHTTP bool, tunnel ...bool) (*Mount, error) {
+	canTunnel := len(tunnel) > 0 && tunnel[0]
 	path = strings.TrimSpace(path)
 	if path == "" || !filepath.IsAbs(path) {
 		return nil, errors.New("mount path must be absolute")
@@ -581,8 +651,8 @@ func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description
 	if err != nil {
 		return nil, err
 	}
-	m := &Mount{ID: uuid.NewString(), ProjectID: projectID, LunaID: lunaID, Path: path, Alias: alias, Description: description, CanRead: canRead, CanWrite: canWrite, CanExec: canExec, CanHTTP: canHTTP}
-	_, err = s.db.Exec(`INSERT INTO project_mounts(id,project_id,luna_id,path,alias,description,can_read,can_write,can_exec,can_http) VALUES(?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ProjectID, m.LunaID, m.Path, m.Alias, m.Description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP))
+	m := &Mount{ID: uuid.NewString(), ProjectID: projectID, LunaID: lunaID, Path: path, Alias: alias, Description: description, CanRead: canRead, CanWrite: canWrite, CanExec: canExec, CanHTTP: canHTTP, CanTunnel: canTunnel}
+	_, err = s.db.Exec(`INSERT INTO project_mounts(id,project_id,luna_id,path,alias,description,can_read,can_write,can_exec,can_http,can_tunnel) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ProjectID, m.LunaID, m.Path, m.Alias, m.Description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), boolInt(canTunnel))
 	if err != nil {
 		return nil, fmt.Errorf("add mount: %w", err)
 	}
@@ -598,20 +668,20 @@ func boolInt(v bool) int {
 
 func (s *Store) GetMount(id string) (*Mount, error) {
 	var m Mount
-	var r, w, x, h int
-	err := s.db.QueryRow(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h)
+	var r, w, x, h, t int
+	err := s.db.QueryRow(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(m.Alias) == "" {
 		m.Alias = defaultMountAlias(m.Path)
 	}
-	m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP = r != 0, w != 0, x != 0, h != 0
+	m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP, m.CanTunnel = r != 0, w != 0, x != 0, h != 0, t != 0
 	return &m, nil
 }
 
 func (s *Store) ListMounts(projectID string) ([]Mount, error) {
-	rows, err := s.db.Query(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
+	rows, err := s.db.Query(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -619,14 +689,14 @@ func (s *Store) ListMounts(projectID string) ([]Mount, error) {
 	out := make([]Mount, 0)
 	for rows.Next() {
 		var m Mount
-		var r, w, x, h int
-		if err := rows.Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h); err != nil {
+		var r, w, x, h, t int
+		if err := rows.Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(m.Alias) == "" {
 			m.Alias = defaultMountAlias(m.Path)
 		}
-		m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP = r != 0, w != 0, x != 0, h != 0
+		m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP, m.CanTunnel = r != 0, w != 0, x != 0, h != 0, t != 0
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -637,7 +707,8 @@ func (s *Store) UpdateMountPermissions(id string, canRead, canWrite, canExec, ca
 	return err
 }
 
-func (s *Store) UpdateMount(id, alias, description string, canRead, canWrite, canExec, canHTTP bool) error {
+func (s *Store) UpdateMount(id, alias, description string, canRead, canWrite, canExec, canHTTP bool, tunnel ...bool) error {
+	canTunnel := len(tunnel) > 0 && tunnel[0]
 	mount, err := s.GetMount(id)
 	if err != nil {
 		return err
@@ -646,7 +717,7 @@ func (s *Store) UpdateMount(id, alias, description string, canRead, canWrite, ca
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE project_mounts SET alias=?,description=?,can_read=?,can_write=?,can_exec=?,can_http=? WHERE id=?`, alias, description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), id)
+	_, err = s.db.Exec(`UPDATE project_mounts SET alias=?,description=?,can_read=?,can_write=?,can_exec=?,can_http=?,can_tunnel=? WHERE id=?`, alias, description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), boolInt(canTunnel), id)
 	return err
 }
 

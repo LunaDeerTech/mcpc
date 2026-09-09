@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -219,7 +220,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 	defer conn.Close(websocket.StatusNormalClosure, "agent stopping")
 	conn.SetReadLimit(8 << 20)
 	writer := &wsWriter{conn: conn}
-	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Config.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch"}, Processes: rt.Snapshot("", "")})
+	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Config.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy"}, Processes: rt.Snapshot("", "")})
 	if err := writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload}); err != nil {
 		return err
 	}
@@ -298,6 +299,11 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 				}
 				pendingMu.Unlock()
 			}(envelope.RequestID, envelope.Operation, request, requestCtx)
+		case protocol.TypeTunnelOpen:
+			var open protocol.TunnelOpen
+			if json.Unmarshal(envelope.Payload, &open) == nil {
+				go c.openTunnelStream(ctx, rt, open)
+			}
 		case protocol.TypeCancel:
 			pendingMu.Lock()
 			if cancel := pending[envelope.RequestID]; cancel != nil {
@@ -370,4 +376,55 @@ func (w *wsWriter) send(ctx context.Context, envelope protocol.Envelope) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (c *Client) openTunnelStream(ctx context.Context, rt *Runtime, open protocol.TunnelOpen) {
+	port, err := rt.TunnelTarget(open.ProjectID, open.MountID, open.ProcessID)
+	if err != nil || open.Token == "" {
+		return
+	}
+	local, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer local.Close()
+	endpoint, err := tunnelStreamURL(c.Config.TerraURL)
+	if err != nil {
+		return
+	}
+	header := http.Header{}
+	header.Set("X-MCPC-Tunnel-Token", open.Token)
+	ws, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		return
+	}
+	ws.SetReadLimit(-1)
+	remote := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+	defer remote.Close()
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(local, remote)
+		if tcp, ok := local.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() { _, _ = io.Copy(remote, local); done <- struct{}{} }()
+	<-done
+}
+
+func tunnelStreamURL(base string) (string, error) {
+	u, err := url.Parse(strings.TrimRight(base, "/") + "/agent/v1/tunnel-stream")
+	if err != nil || u.Host == "" {
+		return "", errors.New("invalid terra URL")
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	default:
+		return "", errors.New("terra URL must use http or https")
+	}
+	return u.String(), nil
 }

@@ -15,6 +15,7 @@ const (
 	TypeResponse        = "response"
 	TypeCancel          = "cancel"
 	TypeProcessSnapshot = "process_snapshot"
+	TypeTunnelOpen      = "tunnel_open"
 )
 
 type Envelope struct {
@@ -97,6 +98,13 @@ type ProcessOutputRequest struct {
 
 type StopProcessRequest struct {
 	ProcessID string `json:"process_id"`
+}
+
+type TunnelOpen struct {
+	ProjectID string `json:"project_id"`
+	MountID   string `json:"mount_id"`
+	ProcessID string `json:"process_id"`
+	Token     string `json:"token"`
 }
 
 type HTTPFetchRequest struct {

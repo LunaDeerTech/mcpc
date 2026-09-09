@@ -29,9 +29,7 @@ const (
 var allowedScopes = map[string]bool{
 	"files.read":       true,
 	"files.write":      true,
-	"commands.execute": true,
-	"http.fetch":       true,
-}
+	"commands.execute": true, "http.fetch": true, "tunnels.manage": true}
 
 type Service struct {
 	Store       *store.Store
@@ -116,9 +114,8 @@ func (a *Service) ProtectedResourceMetadata(projectID string) map[string]any {
 }
 
 func scopeList() []string {
-	return []string{"files.read", "files.write", "commands.execute", "http.fetch"}
+	return []string{"files.read", "files.write", "commands.execute", "http.fetch", "tunnels.manage"}
 }
-
 func (a *Service) AuthorizationMetadata() map[string]any {
 	return map[string]any{
 		"issuer": a.Issuer,

@@ -32,6 +32,23 @@ export interface Mount {
   write: boolean;
   execute: boolean;
   http_fetch: boolean;
+  tunnel: boolean;
+}
+
+export interface Tunnel {
+  tunnel_id: string;
+  url: string;
+  project_id: string;
+  mount_id: string;
+  luna_id: string;
+  process_id: string;
+  port: number;
+  created_at: string;
+  expires_at: string;
+  closed_at?: string;
+  last_accessed_at?: string;
+  request_count: number;
+  status: "active" | "offline" | "expired" | "closed";
 }
 
 export interface DirectoryEntry {

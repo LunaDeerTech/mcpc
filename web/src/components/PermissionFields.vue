@@ -5,6 +5,7 @@ type Permissions = {
   write: boolean;
   execute: boolean;
   http_fetch: boolean;
+  tunnel: boolean;
 };
 const props = defineProps<{ modelValue: Permissions; disabled?: boolean }>();
 const emit = defineEmits<{ "update:modelValue": [value: Permissions] }>();
@@ -21,6 +22,11 @@ const items = [
     label: "本地服务访问",
     description: "访问 Luna 托管进程提供的本地 HTTP 服务",
   },
+  {
+    key: "tunnel",
+    label: "公网隧道",
+    description: "允许将 MCPC 托管进程临时暴露到公网",
+  },
 ] as const;
 function update(key: keyof Permissions, value: boolean) {
   emit("update:modelValue", { ...props.modelValue, [key]: value });
@@ -36,13 +42,13 @@ function update(key: keyof Permissions, value: boolean) {
         :model-value="modelValue[item.key]"
         :label="item.label"
         :description="item.description"
-        :danger="item.key === 'execute'"
+        :danger="item.key === 'execute' || item.key === 'tunnel'"
         :disabled="disabled"
         @update:model-value="update(item.key, $event)"
       />
     </div>
-    <p v-if="modelValue.execute" class="inline-warning">
-      执行权限允许以 Luna 所在系统用户的完整权限运行命令，请仅向可信项目开放。
+    <p v-if="modelValue.execute || modelValue.tunnel" class="inline-warning">
+      执行权限可运行任意命令；公网隧道会生成无需登录即可访问的临时 bearer URL。请仅向可信项目开放。
     </p>
   </fieldset>
 </template>

@@ -57,15 +57,16 @@ export function fileSize(value?: number): string {
   return `${(value / 1048576).toFixed(1)} MB`;
 }
 export function initialPermissions() {
-  return { read: true, write: false, execute: false, http_fetch: false };
+  return { read: true, write: false, execute: false, http_fetch: false, tunnel: false };
 }
 export function hasPermission(value: {
   read: boolean;
   write: boolean;
   execute: boolean;
   http_fetch: boolean;
+  tunnel: boolean;
 }) {
-  return value.read || value.write || value.execute || value.http_fetch;
+  return value.read || value.write || value.execute || value.http_fetch || value.tunnel;
 }
 export function absolutePath(value: string, os?: string) {
   return os === "windows"

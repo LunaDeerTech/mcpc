@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -26,11 +27,18 @@ var (
 )
 
 type Broker struct {
-	store  *store.Store
-	mu     sync.RWMutex
-	conns  map[string]*Connection
-	nonces map[string]challenge
-	status map[string]protocol.Hello
+	store   *store.Store
+	mu      sync.RWMutex
+	conns   map[string]*Connection
+	nonces  map[string]challenge
+	status  map[string]protocol.Hello
+	streams map[string]*tunnelStreamWait
+}
+
+type tunnelStreamWait struct {
+	LunaID    string
+	ExpiresAt time.Time
+	Ready     chan net.Conn
 }
 
 type challenge struct {
@@ -51,7 +59,104 @@ type Connection struct {
 }
 
 func NewBroker(s *store.Store) *Broker {
-	return &Broker{store: s, conns: make(map[string]*Connection), nonces: make(map[string]challenge), status: make(map[string]protocol.Hello)}
+	return &Broker{store: s, conns: make(map[string]*Connection), nonces: make(map[string]challenge), status: make(map[string]protocol.Hello), streams: make(map[string]*tunnelStreamWait)}
+}
+
+func randomStreamToken() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func (b *Broker) HasCapability(lunaID, capability string) bool {
+	b.mu.RLock()
+	h, ok := b.status[lunaID]
+	b.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	for _, item := range h.Capabilities {
+		if item == capability {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Broker) OpenTunnelStream(ctx context.Context, lunaID string, req protocol.TunnelOpen) (net.Conn, error) {
+	if !b.HasCapability(lunaID, "tunnel_proxy") {
+		return nil, ErrOffline
+	}
+	token, err := randomStreamToken()
+	if err != nil {
+		return nil, err
+	}
+	wait := &tunnelStreamWait{LunaID: lunaID, ExpiresAt: time.Now().UTC().Add(10 * time.Second), Ready: make(chan net.Conn, 1)}
+	b.mu.Lock()
+	b.streams[token] = wait
+	c := b.conns[lunaID]
+	b.mu.Unlock()
+	if c == nil {
+		b.mu.Lock()
+		delete(b.streams, token)
+		b.mu.Unlock()
+		return nil, ErrOffline
+	}
+	req.Token = token
+	payload, _ := json.Marshal(req)
+	if err := c.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeTunnelOpen, Payload: payload}); err != nil {
+		b.mu.Lock()
+		delete(b.streams, token)
+		b.mu.Unlock()
+		return nil, ErrUnknown
+	}
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case conn := <-wait.Ready:
+		return conn, nil
+	case <-ctx.Done():
+		b.mu.Lock()
+		delete(b.streams, token)
+		b.mu.Unlock()
+		return nil, ctx.Err()
+	case <-timer.C:
+		b.mu.Lock()
+		delete(b.streams, token)
+		b.mu.Unlock()
+		return nil, context.DeadlineExceeded
+	}
+}
+
+func (b *Broker) ServeTunnelStream(w http.ResponseWriter, r *http.Request) error {
+	token := r.Header.Get("X-MCPC-Tunnel-Token")
+	b.mu.Lock()
+	wait := b.streams[token]
+	if wait != nil {
+		delete(b.streams, token)
+	}
+	b.mu.Unlock()
+	if wait == nil || !wait.ExpiresAt.After(time.Now().UTC()) {
+		return ErrUnauthorized
+	}
+	if luna, err := b.store.GetLuna(wait.LunaID); err != nil || luna.Revoked {
+		return ErrUnauthorized
+	}
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return err
+	}
+	c.SetReadLimit(-1)
+	nc := websocket.NetConn(context.Background(), c, websocket.MessageBinary)
+	select {
+	case wait.Ready <- nc:
+		return nil
+	default:
+		_ = nc.Close()
+		return ErrUnknown
+	}
 }
 
 func (b *Broker) IssueChallenge(lunaID string) (string, time.Time, error) {

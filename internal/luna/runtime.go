@@ -102,6 +102,21 @@ func (r *Runtime) Snapshot(projectID, mountID string) []protocol.ProcessInfo {
 	return r.listProcesses(projectID, mountID)
 }
 
+func (r *Runtime) TunnelTarget(projectID, mountID, processID string) (int, error) {
+	r.mu.RLock()
+	p := r.processes[processID]
+	r.mu.RUnlock()
+	if p == nil {
+		return 0, errors.New("process not found")
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.info.ProjectID != projectID || p.info.MountID != mountID || !p.info.Running || p.info.Port <= 0 {
+		return 0, errors.New("process not found")
+	}
+	return p.info.Port, nil
+}
+
 func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Request) protocol.Response {
 	if permission := requiredPermission(operation); permission != "" && !req.Permissions[permission] {
 		return failure("PERMISSION_DENIED", "operation is not enabled for this mount")
@@ -209,6 +224,16 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 		if err == nil {
 			payload, err = r.httpFetch(ctx, req.ProjectID, req.MountID, p)
 		}
+	case "resolve_tunnel_target":
+		var p protocol.ProcessOutputRequest
+		err = decode(req.Payload, &p)
+		if err == nil {
+			var port int
+			port, err = r.TunnelTarget(req.ProjectID, req.MountID, p.ProcessID)
+			if err == nil {
+				payload = map[string]any{"process_id": p.ProcessID, "port": port}
+			}
+		}
 	default:
 		return failure("UNKNOWN_OPERATION", operation)
 	}
@@ -232,6 +257,8 @@ func requiredPermission(operation string) string {
 		return "execute"
 	case "http_fetch":
 		return "http_fetch"
+	case "resolve_tunnel_target":
+		return "tunnel"
 	default:
 		return ""
 	}

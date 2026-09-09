@@ -20,6 +20,8 @@ import {
   renameProject,
   deleteProject,
   browseLuna,
+  listTunnels,
+  closeTunnel,
 } from "../api";
 import type { Mount, DirectoryResult } from "../types";
 import { usePageData } from "../composables/pageData";
@@ -30,6 +32,7 @@ import {
   mountAliasFromPath,
   platform,
   lunaStatus,
+  dateTime,
 } from "../format";
 import PageHeader from "../components/PageHeader.vue";
 import RefreshButton from "../components/RefreshButton.vue";
@@ -49,14 +52,15 @@ const route = useRoute(),
   { show } = useToast();
 const id = computed(() => String(route.params.id));
 const { data, loading, error, updated, refresh } = usePageData(async () => {
-  const [projects, mounts, lunas] = await Promise.all([
+  const [projects, mounts, lunas, tunnels] = await Promise.all([
     listProjects(),
     listMounts(id.value),
     listLunas(),
+    listTunnels(id.value),
   ]);
   const project = projects.find((p) => p.id === id.value);
   if (!project) throw new APIError("项目不存在", "NOT_FOUND", 404);
-  return { project, mounts, lunas };
+  return { project, mounts, lunas, tunnels };
 }, id);
 const online = computed(
     () => data.value?.lunas.filter((l) => l.online && !l.revoked) || [],
@@ -172,7 +176,7 @@ const editChanged = computed(
       editMount.value &&
         (editAlias.value !== editMount.value.alias ||
           editDescription.value !== editMount.value.description ||
-          (["read", "write", "execute", "http_fetch"] as const).some(
+          (["read", "write", "execute", "http_fetch", "tunnel"] as const).some(
             (k) => editPermissions.value[k] !== editMount.value![k],
           )),
     ),
@@ -186,6 +190,7 @@ function openEdit(m: Mount) {
     write: m.write,
     execute: m.execute,
     http_fetch: m.http_fetch,
+    tunnel: m.tunnel,
   };
   editError.value = "";
   removeOpen.value = false;
@@ -298,6 +303,20 @@ function closeBrowse() {
   browseMount.value = null;
   result.value = null;
   browseBusy.value = false;
+}
+const closingTunnel = ref("");
+async function closePublicTunnel(tunnelId: string) {
+  if (closingTunnel.value) return;
+  closingTunnel.value = tunnelId;
+  try {
+    await closeTunnel(id.value, tunnelId);
+    show("公网隧道已关闭", "success");
+    await refresh();
+  } catch (cause) {
+    show(cause instanceof Error ? cause.message : "关闭隧道失败", "danger");
+  } finally {
+    closingTunnel.value = "";
+  }
 }
 </script>
 <template>
@@ -452,12 +471,28 @@ function closeBrowse() {
           ></EmptyState
         >
       </section>
+      <section class="panel">
+        <header class="panel-heading">
+          <h2>公网隧道 <span class="muted">· {{ data.tunnels.length }}</span></h2>
+        </header>
+        <div v-if="data.tunnels.length" class="table-wrap">
+          <table class="data-table responsive-table">
+            <thead><tr><th>地址</th><th>状态</th><th>目标</th><th>到期时间</th><th><span class="sr-only">操作</span></th></tr></thead>
+            <tbody>
+              <tr v-for="tunnel in data.tunnels" :key="tunnel.tunnel_id">
+                <td class="name-cell"><a class="text-link" :href="tunnel.url" target="_blank" rel="noreferrer">{{ tunnel.url }}</a><ValueField :value="tunnel.tunnel_id" label="ID" compact /></td>
+                <td><StatusBadge :label="tunnel.status === 'active' ? '可访问' : tunnel.status === 'offline' ? 'Luna 离线' : tunnel.status === 'expired' ? '已过期' : '已关闭'" :tone="tunnel.status === 'active' ? 'success' : tunnel.status === 'offline' ? 'neutral' : 'danger'" /></td>
+                <td><code>{{ tunnel.process_id }}</code><br /><small>127.0.0.1:{{ tunnel.port }}</small></td>
+                <td>{{ dateTime(tunnel.expires_at) }}</td>
+                <td class="action-cell"><button v-if="tunnel.status === 'active' || tunnel.status === 'offline'" class="button danger small" :disabled="Boolean(closingTunnel)" @click="closePublicTunnel(tunnel.tunnel_id)">{{ closingTunnel === tunnel.tunnel_id ? '关闭中…' : '关闭' }}</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <EmptyState v-else title="暂无公网隧道" description="MCP 客户端可将运行中的托管进程临时暴露到公网；公开 URL 本身即访问凭证。" />
+      </section>
       <p v-if="executeCount" class="inline-warning">
-        有
-        {{
-          executeCount
-        }}
-        个挂载允许执行命令。请仅将此项目地址提供给可信客户端。
+        有 {{ executeCount }} 个挂载允许执行命令。请仅将此项目地址提供给可信客户端。
       </p></template
     >
     <AppModal

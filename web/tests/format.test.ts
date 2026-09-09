@@ -8,6 +8,7 @@ import {
   absolutePath,
   mountAliasFromPath,
 } from "../src/format";
+
 describe("display contracts", () => {
   it("never displays missing, invalid or Go zero dates as a historical connection", () => {
     for (const value of [undefined, "", "invalid", "0001-01-01T00:00:00Z"]) {
@@ -16,12 +17,14 @@ describe("display contracts", () => {
     }
     expect(timestamp("2026-09-09T00:00:00Z")).toBeGreaterThan(0);
   });
+
   it("joins only available platform details", () => {
     expect(platform({ os: "darwin", arch: "arm64" })).toBe(
       "macOS · Apple Silicon",
     );
     expect(platform({ os: "linux" })).toBe("Linux");
   });
+
   it("starts each new permission form independently with read only", () => {
     const previous = initialPermissions();
     previous.execute = true;
@@ -31,6 +34,7 @@ describe("display contracts", () => {
       write: false,
       execute: false,
       http_fetch: false,
+      tunnel: false,
     });
     expect(
       hasPermission({
@@ -38,14 +42,17 @@ describe("display contracts", () => {
         write: false,
         execute: false,
         http_fetch: false,
+        tunnel: false,
       }),
     ).toBe(false);
   });
+
   it("validates absolute paths for the selected device", () => {
     expect(absolutePath("/workspace", "linux")).toBe(true);
     expect(absolutePath("workspace", "linux")).toBe(false);
     expect(absolutePath("C:\\workspace", "windows")).toBe(true);
   });
+
   it("derives mount aliases from path endings", () => {
     expect(mountAliasFromPath("/data/runtime")).toBe("runtime");
     expect(mountAliasFromPath("/data/proj-src/")).toBe("proj-src");

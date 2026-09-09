@@ -193,6 +193,10 @@ func (s *Server) routes() http.Handler {
 		api.Get("/overview", s.overview)
 		api.Get("/lunas", s.listLunas)
 		api.Post("/lunas", s.createLuna)
+		api.Patch("/lunas/{luna_id}", s.renameLuna)
+		api.Post("/lunas/{luna_id}", s.renameLuna)
+		api.Delete("/lunas/{luna_id}", s.deleteLuna)
+		api.Post("/lunas/{luna_id}/delete", s.deleteLuna)
 		api.Post("/lunas/{luna_id}/rotate-token", s.rotateLunaToken)
 		api.Post("/lunas/{luna_id}/revoke", s.revokeLuna)
 		api.Get("/lunas/{luna_id}/browse", s.browseLuna)
@@ -873,6 +877,42 @@ func (s *Server) createLuna(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	auth.JSON(w, http.StatusCreated, map[string]any{"luna": enrollment.Luna, "token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token)})
+}
+
+func (s *Server) renameLuna(w http.ResponseWriter, r *http.Request) {
+	var req lunaRequest
+	if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	id := chi.URLParam(r, "luna_id")
+	if _, err := s.store.GetLuna(id); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "Luna not found"})
+		return
+	}
+	if err := s.store.RenameLuna(id, req.Name); err != nil {
+		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"updated": true})
+}
+
+func (s *Server) deleteLuna(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "luna_id")
+	if _, err := s.store.GetLuna(id); err != nil {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "Luna not found"})
+		return
+	}
+	if err := s.store.DeleteLuna(id); err != nil {
+		if errors.Is(err, store.ErrLunaHasMounts) {
+			auth.JSON(w, http.StatusConflict, map[string]string{"error": "Luna still has project mounts; remove them before deleting"})
+			return
+		}
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.broker.Disconnect(id)
+	auth.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
 func (s *Server) rotateLunaToken(w http.ResponseWriter, r *http.Request) {

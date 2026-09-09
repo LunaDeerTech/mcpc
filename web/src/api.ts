@@ -122,6 +122,13 @@ export const createLuna = (name: string) =>
     method: "POST",
     body: JSON.stringify({ name }),
   });
+export const renameLuna = (id: string, name: string) =>
+  api<{ updated: boolean }>(`/api/v1/lunas/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name }),
+  });
+export const deleteLuna = (id: string) =>
+  api<{ deleted: boolean }>(`/api/v1/lunas/${id}`, { method: "DELETE" });
 export const rotateLunaToken = (id: string) =>
   api<{ token: string; install_command: string }>(
     `/api/v1/lunas/${id}/rotate-token`,

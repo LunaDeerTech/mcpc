@@ -1,11 +1,20 @@
 <script setup lang="ts">
-import { Monitor, RotateCcw, ShieldOff } from "lucide-vue-next";
-import { ref, computed } from "vue";
+import {
+  Monitor,
+  MoreHorizontal,
+  Pencil,
+  RotateCcw,
+  ShieldOff,
+  Trash2,
+} from "lucide-vue-next";
+import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   APIError,
   listLunas,
   browseLuna,
+  renameLuna,
+  deleteLuna,
   rotateLunaToken,
   revokeLuna,
 } from "../api";
@@ -19,9 +28,12 @@ import StatusBadge from "../components/StatusBadge.vue";
 import ValueField from "../components/ValueField.vue";
 import DirectoryContents from "../components/DirectoryContents.vue";
 import AppModal from "../components/AppModal.vue";
+import NameForm from "../components/NameForm.vue";
 import EnrollmentModal from "../components/EnrollmentModal.vue";
+import { useToast } from "../composables/toast";
 const route = useRoute(),
-  router = useRouter();
+  router = useRouter(),
+  { show } = useToast();
 const id = computed(() => String(route.params.id));
 const {
   data: luna,
@@ -34,6 +46,51 @@ const {
   if (!item) throw new APIError("设备不存在", "NOT_FOUND", 404);
   return item;
 }, id);
+const renameOpen = ref(false),
+  name = ref(""),
+  renameError = ref(""),
+  deleteOpen = ref(false),
+  deleteError = ref(""),
+  saving = ref(false),
+  menu = ref<HTMLDetailsElement>();
+function closeMenu() {
+  if (menu.value) menu.value.open = false;
+}
+function outside(e: MouseEvent) {
+  if (menu.value && !menu.value.contains(e.target as Node)) closeMenu();
+}
+onMounted(() => document.addEventListener("click", outside));
+onBeforeUnmount(() => document.removeEventListener("click", outside));
+async function rename() {
+  if (saving.value || !name.value.trim()) return;
+  saving.value = true;
+  renameError.value = "";
+  try {
+    await renameLuna(id.value, name.value.trim());
+    renameOpen.value = false;
+    show("Luna 名称已更新", "success");
+    await refresh();
+  } catch (cause) {
+    renameError.value =
+      cause instanceof Error ? cause.message : "重命名失败，请重试。";
+  } finally {
+    saving.value = false;
+  }
+}
+async function destroy() {
+  if (saving.value) return;
+  saving.value = true;
+  deleteError.value = "";
+  try {
+    await deleteLuna(id.value);
+    await router.push("/lunas");
+  } catch (cause) {
+    deleteError.value =
+      cause instanceof Error ? cause.message : "删除失败，请重试。";
+  } finally {
+    saving.value = false;
+  }
+}
 const path = ref(""),
   directory = ref<DirectoryResult | null>(null),
   browseLoading = ref(false),
@@ -96,7 +153,38 @@ async function action(kind: "rotate" | "revoke") {
         ><StatusBadge v-bind="lunaStatus(luna)" /></template
       ><template v-if="luna" #subtitle
         ><ValueField :value="luna.id" label="ID" compact /></template
-      ><RefreshButton :loading="loading" @click="refresh()" /></PageHeader
+      ><RefreshButton :loading="loading" @click="refresh()" />
+      <details
+        v-if="luna"
+        ref="menu"
+        class="action-menu"
+        @keydown.esc.stop="closeMenu"
+      >
+        <summary class="button secondary" aria-label="更多 Luna 操作">
+          <MoreHorizontal :size="18" />更多
+        </summary>
+        <div class="menu-popover">
+          <button
+            @click="
+              closeMenu();
+              name = luna.name;
+              renameError = '';
+              renameOpen = true;
+            "
+          >
+            <Pencil :size="16" />重命名</button
+          ><button
+            class="danger-text"
+            @click="
+              closeMenu();
+              deleteError = '';
+              deleteOpen = true;
+            "
+          >
+            <Trash2 :size="16" />删除 Luna
+          </button>
+        </div>
+      </details></PageHeader
     ><LoadState
       :loading="loading"
       :error="error"
@@ -273,6 +361,65 @@ async function action(kind: "rotate" | "revoke") {
             @click="action('revoke')"
           >
             {{ actionLoading ? "注销中…" : "确认注销" }}
+          </button>
+        </div></template
+      ></AppModal
+    ><AppModal
+      :open="renameOpen"
+      title="重命名 Luna"
+      :busy="saving"
+      @close="renameOpen = false"
+      ><NameForm
+        id="rename-luna"
+        v-model="name"
+        label="Luna 名称"
+        :maxlength="100"
+        :busy="saving"
+        :error="renameError"
+        @submit="rename"
+        ><small>重命名不会改变 Luna ID。</small></NameForm
+      ><template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="saving"
+            @click="renameOpen = false"
+          >
+            取消</button
+          ><button
+            class="button primary"
+            type="submit"
+            form="rename-luna"
+            :disabled="saving || !name.trim() || name.trim() === luna?.name"
+          >
+            {{ saving ? "保存中…" : "保存名称" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="deleteOpen"
+      title="删除 Luna"
+      :busy="saving"
+      @close="deleteOpen = false"
+      ><p class="delete-target">{{ luna?.name }}</p>
+      <p>
+        删除后，Luna
+        的设备记录和注册令牌会永久移除，在线连接也会被断开；如仍有关联项目挂载，需要先移除挂载。此操作不可撤销。
+      </p>
+      <p v-if="deleteError" class="form-error" role="alert">
+        {{ deleteError }}
+      </p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="saving"
+            @click="deleteOpen = false"
+          >
+            取消</button
+          ><button class="button danger" :disabled="saving" @click="destroy">
+            {{ saving ? "删除中…" : "删除 Luna" }}
           </button>
         </div></template
       ></AppModal

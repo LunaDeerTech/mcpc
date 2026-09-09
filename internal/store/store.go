@@ -21,6 +21,8 @@ type Store struct {
 	db *sql.DB
 }
 
+var ErrLunaHasMounts = errors.New("luna has project mounts")
+
 type Luna struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
@@ -335,6 +337,35 @@ func (s *Store) ListLunas() ([]Luna, error) {
 func (s *Store) TouchLuna(id string) error {
 	_, err := s.db.Exec(`UPDATE lunas SET last_seen=? WHERE id=? AND revoked=0`, time.Now().UTC().Format(time.RFC3339Nano), id)
 	return err
+}
+
+func (s *Store) RenameLuna(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("luna name is required")
+	}
+	_, err := s.db.Exec(`UPDATE lunas SET name=? WHERE id=?`, name, id)
+	return err
+}
+
+func (s *Store) DeleteLuna(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var mountCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_mounts WHERE luna_id=?`, id).Scan(&mountCount); err != nil {
+		return err
+	}
+	if mountCount > 0 {
+		return ErrLunaHasMounts
+	}
+	if _, err := tx.Exec(`DELETE FROM lunas WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RevokeLuna(id string) error {

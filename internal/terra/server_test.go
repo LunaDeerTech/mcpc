@@ -261,3 +261,111 @@ func TestOAuthCSPAllowsOnlyValidatedCallbackOrigin(t *testing.T) {
 		t.Fatalf("invalid callback must not widen CSP, got %q", invalidPolicy)
 	}
 }
+
+func TestLunaManagementAPI(t *testing.T) {
+	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+		Web:           web,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	luna, err := server.store.CreateLuna("Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := server.store.CreateLuna("Other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := server.store.CreateProject("Workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.store.AddMount(project.ID, luna.Luna.ID, "/tmp/work", true, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	login := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(`{"password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(login, loginReq)
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var session struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &session); err != nil || session.CSRF == "" {
+		t.Fatalf("missing session csrf: %s", login.Body.String())
+	}
+	cookies := login.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("login did not return a session cookie")
+	}
+
+	request := func(method, path, body string, csrf bool) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.AddCookie(cookies[0])
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if csrf {
+			req.Header.Set("X-CSRF-Token", session.CSRF)
+		}
+		server.Handler().ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	missingCSRF := request(http.MethodPatch, "/api/v1/lunas/"+luna.Luna.ID, `{"name":"Renamed"}`, false)
+	if missingCSRF.Code != http.StatusForbidden {
+		t.Fatalf("rename without csrf should be forbidden: %d %s", missingCSRF.Code, missingCSRF.Body.String())
+	}
+	rename := request(http.MethodPatch, "/api/v1/lunas/"+luna.Luna.ID, `{"name":"Renamed"}`, true)
+	if rename.Code != http.StatusOK || !strings.Contains(rename.Body.String(), `"updated":true`) {
+		t.Fatalf("rename Luna: %d %s", rename.Code, rename.Body.String())
+	}
+	if renamed, err := server.store.GetLuna(luna.Luna.ID); err != nil || renamed.Name != "Renamed" {
+		t.Fatalf("renamed Luna not persisted: %v, %+v", err, renamed)
+	}
+
+	duplicate := request(http.MethodPatch, "/api/v1/lunas/"+other.Luna.ID, `{"name":"renamed"}`, true)
+	if duplicate.Code != http.StatusConflict {
+		t.Fatalf("duplicate Luna name should conflict: %d %s", duplicate.Code, duplicate.Body.String())
+	}
+	empty := request(http.MethodPatch, "/api/v1/lunas/"+other.Luna.ID, `{"name":"  "}`, true)
+	if empty.Code != http.StatusBadRequest {
+		t.Fatalf("empty Luna name should be rejected: %d %s", empty.Code, empty.Body.String())
+	}
+
+	blocked := request(http.MethodDelete, "/api/v1/lunas/"+luna.Luna.ID, "", true)
+	if blocked.Code != http.StatusConflict || !strings.Contains(blocked.Body.String(), "project mounts") {
+		t.Fatalf("mounted Luna deletion should conflict: %d %s", blocked.Code, blocked.Body.String())
+	}
+	if _, err := server.store.GetLuna(luna.Luna.ID); err != nil {
+		t.Fatalf("mounted Luna should remain after rejected deletion: %v", err)
+	}
+
+	deletable, err := server.store.CreateLuna("Disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted := request(http.MethodDelete, "/api/v1/lunas/"+deletable.Luna.ID, "", true)
+	if deleted.Code != http.StatusOK || !strings.Contains(deleted.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete Luna: %d %s", deleted.Code, deleted.Body.String())
+	}
+	if _, err := server.store.GetLuna(deletable.Luna.ID); err == nil {
+		t.Fatal("deleted Luna should not remain")
+	}
+
+	missing := request(http.MethodDelete, "/api/v1/lunas/missing", "", true)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing Luna deletion should be 404: %d %s", missing.Code, missing.Body.String())
+	}
+}

@@ -1,15 +1,27 @@
 package terra
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
+
+	"github.com/LunaDeerTech/mcpc/internal/auth"
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
+	"github.com/LunaDeerTech/mcpc/internal/store"
+	"github.com/coder/websocket"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestEmbeddedFrontendAndOverview(t *testing.T) {
@@ -368,4 +380,357 @@ func TestLunaManagementAPI(t *testing.T) {
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("missing Luna deletion should be 404: %d %s", missing.Code, missing.Body.String())
 	}
+}
+
+func TestMountMetadataManagementAPI(t *testing.T) {
+	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+		Web:           web,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	project, err := server.store.CreateProject("Mount metadata API")
+	if err != nil {
+		t.Fatal(err)
+	}
+	luna, err := server.store.CreateLuna("API Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount, err := server.store.AddMountWithMetadata(project.ID, luna.Luna.ID, "/data/runtime", "runtime", "运行时测试目录", true, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	login := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(`{"password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(login, loginReq)
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	cookies := login.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("login did not return a session cookie")
+	}
+	var session struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &session); err != nil || session.CSRF == "" {
+		t.Fatalf("missing session csrf: %s", login.Body.String())
+	}
+
+	list := httptest.NewRecorder()
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+project.ID+"/mounts", nil)
+	listReq.AddCookie(cookies[0])
+	server.Handler().ServeHTTP(list, listReq)
+	if list.Code != http.StatusOK {
+		t.Fatalf("list mounts: %d %s", list.Code, list.Body.String())
+	}
+	var mounts []struct {
+		ID          string `json:"id"`
+		LunaID      string `json:"luna_id"`
+		LunaName    string `json:"luna_name"`
+		Alias       string `json:"alias"`
+		Description string `json:"description"`
+		Path        string `json:"path"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &mounts); err != nil {
+		t.Fatal(err)
+	}
+	if len(mounts) != 1 || mounts[0].ID != mount.ID || mounts[0].LunaID != luna.Luna.ID || mounts[0].LunaName != "API Desk" || mounts[0].Alias != "runtime" || mounts[0].Description != "运行时测试目录" || mounts[0].Path != "/data/runtime" {
+		t.Fatalf("management API lost mount identity or metadata: %#v", mounts)
+	}
+
+	patch := httptest.NewRecorder()
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/projects/"+project.ID+"/mounts/"+mount.ID, strings.NewReader(`{"alias":"runtime-updated","description":"更新后的测试目录","read":true,"write":true,"execute":true,"http_fetch":false}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchReq.Header.Set("X-CSRF-Token", session.CSRF)
+	patchReq.AddCookie(cookies[0])
+	server.Handler().ServeHTTP(patch, patchReq)
+	if patch.Code != http.StatusOK {
+		t.Fatalf("update mount: %d %s", patch.Code, patch.Body.String())
+	}
+	updated, err := server.store.GetMount(mount.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Alias != "runtime-updated" || updated.Description != "更新后的测试目录" || updated.LunaID != luna.Luna.ID || updated.LunaName != "API Desk" || updated.Path != "/data/runtime" || !updated.CanWrite {
+		t.Fatalf("updated mount lost identity or metadata: %#v", updated)
+	}
+}
+
+func TestMCPListMountsIncludesMetadataAndDeviceIdentity(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	project, err := server.store.CreateProject("MCP mount metadata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstLuna, err := server.store.CreateLuna("Runtime Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLuna, err := server.store.CreateLuna("Source Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := server.store.AddMountWithMetadata(project.ID, firstLuna.Luna.ID, "/data/runtime", "workspace", "运行时构建和测试目录", true, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := server.store.AddMountWithMetadata(project.ID, secondLuna.Luna.ID, "/data/proj-src", "workspace", "源代码目录", true, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "test-mcpc", Version: "test"}, nil)
+	claims := &auth.Claims{ClientID: "test-client", Resource: server.auth.ProjectResource(project.ID), Scopes: map[string]bool{"files.read": true}}
+	addProjectTools(server, mcpServer, project.ID, claims)
+	ctx := context.Background()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := mcpServer.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	tools, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listTool *mcp.Tool
+	for _, tool := range tools.Tools {
+		if tool.Name == "list_mounts" {
+			listTool = tool
+			break
+		}
+	}
+	if listTool == nil || !strings.Contains(listTool.Description, "luna_name") || !strings.Contains(listTool.Description, "mount_id") {
+		t.Fatalf("list_mounts tool does not explain device-aware selection: %#v", listTool)
+	}
+	result, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "list_mounts", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("list_mounts returned tool error: %#v", result)
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Mounts []struct {
+			MountID     string `json:"mount_id"`
+			DisplayName string `json:"display_name"`
+			Description string `json:"description"`
+			LunaID      string `json:"luna_id"`
+			LunaName    string `json:"luna_name"`
+			Path        string `json:"path"`
+		} `json:"mounts"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("decode list_mounts structured output %s: %v", data, err)
+	}
+	if len(payload.Mounts) != 2 {
+		t.Fatalf("expected two MCP mounts, got %s", data)
+	}
+	byPath := map[string]struct {
+		mountID, displayName, description, lunaID, lunaName string
+	}{}
+	for _, mount := range payload.Mounts {
+		byPath[mount.Path] = struct {
+			mountID, displayName, description, lunaID, lunaName string
+		}{mount.MountID, mount.DisplayName, mount.Description, mount.LunaID, mount.LunaName}
+	}
+	runtimeInfo, ok := byPath["/data/runtime"]
+	if !ok || runtimeInfo.mountID != first.ID || runtimeInfo.displayName != "workspace" || runtimeInfo.description != "运行时构建和测试目录" || runtimeInfo.lunaID != firstLuna.Luna.ID || runtimeInfo.lunaName != "Runtime Desk" {
+		t.Fatalf("runtime MCP mount lost metadata or device identity: %#v", runtimeInfo)
+	}
+	sourceInfo, ok := byPath["/data/proj-src"]
+	if !ok || sourceInfo.mountID != second.ID || sourceInfo.displayName != "workspace" || sourceInfo.description != "源代码目录" || sourceInfo.lunaID != secondLuna.Luna.ID || sourceInfo.lunaName != "Source Desk" {
+		t.Fatalf("source MCP mount lost metadata or device identity: %#v", sourceInfo)
+	}
+}
+
+func TestMountIDRoutesCommandToItsLuna(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	enrollTestLuna := func(name string) (*store.Luna, ed25519.PrivateKey) {
+		enrollment, err := server.store.CreateLuna(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		luna, err := server.store.EnrollLuna(enrollment.Token, base64.RawURLEncoding.EncodeToString(public), "test", "linux", "amd64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return luna, private
+	}
+	firstLuna, firstPrivate := enrollTestLuna("First command Luna")
+	secondLuna, secondPrivate := enrollTestLuna("Second command Luna")
+	project, err := server.store.CreateProject("Command routing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstMount, err := server.store.AddMountWithMetadata(project.ID, firstLuna.ID, "/data/runtime", "runtime", "runtime", true, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondMount, err := server.store.AddMountWithMetadata(project.ID, secondLuna.ID, "/data/proj-src", "source", "source", true, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondMount.ID == firstMount.ID || secondMount.LunaID == firstMount.LunaID {
+		t.Fatalf("test mounts should target different Lunas: %#v %#v", firstMount, secondMount)
+	}
+
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	firstConn := connectTestAgent(t, server, httpServer.URL, firstLuna.ID, firstPrivate)
+	defer firstConn.Close(websocket.StatusNormalClosure, "test complete")
+	secondConn := connectTestAgent(t, server, httpServer.URL, secondLuna.ID, secondPrivate)
+	defer secondConn.Close(websocket.StatusNormalClosure, "test complete")
+
+	claims := &auth.Claims{ClientID: "routing-test", Scopes: map[string]bool{"commands.execute": true}}
+	type callResult struct {
+		value any
+		err   error
+	}
+	callDone := make(chan callResult, 1)
+	go func() {
+		value, err := server.call(context.Background(), claims, project.ID, firstMount.ID, "run_command", "commands.execute", protocol.RunCommandRequest{Command: "pwd", CWD: "tests"})
+		callDone <- callResult{value: value, err: err}
+	}()
+
+	requestEnvelope, err := readTestEnvelope(firstConn, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestEnvelope.Type != protocol.TypeRequest || requestEnvelope.Operation != "run_command" {
+		t.Fatalf("unexpected first Luna envelope: %#v", requestEnvelope)
+	}
+	var request protocol.Request
+	if err := json.Unmarshal(requestEnvelope.Payload, &request); err != nil {
+		t.Fatal(err)
+	}
+	if request.MountID != firstMount.ID || request.MountPath != firstMount.Path {
+		t.Fatalf("mount identity was not preserved in dispatch: %#v", request)
+	}
+	if secondEnvelope, secondErr := readTestEnvelope(secondConn, 150*time.Millisecond); secondErr == nil {
+		t.Fatalf("second Luna received a command for first mount: %#v", secondEnvelope)
+	}
+	responsePayload, err := json.Marshal(protocol.Response{OK: true, Payload: json.RawMessage(`{"exit_code":0}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseEnvelope, err := json.Marshal(protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: requestEnvelope.RequestID, Operation: requestEnvelope.Operation, Payload: responsePayload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := firstConn.Write(context.Background(), websocket.MessageText, responseEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-callDone:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("command routing call did not complete")
+	}
+}
+
+func connectTestAgent(t *testing.T, server *Server, baseURL, lunaID string, private ed25519.PrivateKey) *websocket.Conn {
+	t.Helper()
+	nonce, _, err := server.broker.IssueChallenge(lunaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	u, err := url.Parse(strings.TrimRight(baseURL, "/") + "/agent/v1/connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Scheme = "ws"
+	query := u.Query()
+	query.Set("luna_id", lunaID)
+	query.Set("nonce", nonce)
+	query.Set("timestamp", timestamp)
+	query.Set("signature", server.broker.SignMessage(private, nonce, timestamp, lunaID))
+	u.RawQuery = query.Encode()
+	conn, _, err := websocket.Dial(context.Background(), u.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloPayload, err := json.Marshal(protocol.Hello{LunaID: lunaID, Name: lunaID, Version: "test", OS: "linux", Arch: "amd64"})
+	if err != nil {
+		conn.Close(websocket.StatusPolicyViolation, "invalid test hello")
+		t.Fatal(err)
+	}
+	hello, err := json.Marshal(protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload})
+	if err != nil {
+		conn.Close(websocket.StatusPolicyViolation, "invalid test envelope")
+		t.Fatal(err)
+	}
+	if err := conn.Write(context.Background(), websocket.MessageText, hello); err != nil {
+		conn.Close(websocket.StatusPolicyViolation, "hello failed")
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !server.broker.Online(lunaID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !server.broker.Online(lunaID) {
+		conn.Close(websocket.StatusPolicyViolation, "agent did not come online")
+		t.Fatal("test Luna did not come online")
+	}
+	return conn
+}
+
+func readTestEnvelope(conn *websocket.Conn, timeout time.Duration) (protocol.Envelope, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		return protocol.Envelope{}, err
+	}
+	var envelope protocol.Envelope
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return protocol.Envelope{}, err
+	}
+	return envelope, nil
 }

@@ -9,14 +9,14 @@ Model Context Protocol endpoint while Luna keeps the connection outbound.
 Build both binaries:
 
 ```sh
-make build VERSION=0.1.1
+make build VERSION=0.2.0
 ```
 
 To serve local macOS/Linux installer downloads as well, build the four Luna
 artifacts and their checksum manifest:
 
 ```sh
-make build-luna VERSION=0.1.1
+make build-luna VERSION=0.2.0
 ```
 
 Run terra locally:
@@ -37,7 +37,7 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses the fixed published `0.1.1` image and only requires
+The GHCR Compose file uses the fixed published `0.2.0` image and only requires
 `MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
 so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 port `8080` to the container's plain HTTP port 8080 and persists the SQLite
@@ -83,11 +83,11 @@ and write packages.
 Create and push a release tag from a clean checkout:
 
 ```sh
-git tag -a v0.1.1 -m "Release v0.1.1"
+git tag -a v0.2.0 -m "Release v0.2.0"
 git push origin main --follow-tags
 ```
 
-The workflow publishes `ghcr.io/<owner>/<repository>` with `0.1.1`, `0.1`,
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.2.0`, `0.2`,
 and `latest` tags. GitHub may keep a newly published package private until its
 package visibility is changed in the repository's Packages settings. The
 workflow also supports manual dispatch with a version input for retrying a
@@ -129,6 +129,25 @@ trusted. Posting `decision=deny` to the authorization endpoint validates the req
 and returns `access_denied` with the original state to the registered callback,
 without issuing a code or token. Existing signed-in sessions require CSRF protection
 for either decision. Recoverable consent errors return to the authorization page.
+
+### Mount identity and metadata
+
+Each project mount keeps both human-readable metadata and stable execution identity:
+
+- `alias` / MCP `display_name` — user-defined display name; aliases do not need to be unique within a project.
+- `description` — optional description of the directory's purpose.
+- `luna_name` and `luna_id` — the device name and stable device identifier; both remain available to clients.
+- `path` — the exact absolute path on that Luna.
+- `mount_id` — the authoritative mount identifier used for tool calls.
+
+This intentionally changes the meaning of MCP `display_name`: clients that previously
+read a device name from it must use `luna_name` or `luna_id` instead.
+
+MCP clients should call `list_mounts` first and select a mount using the alias,
+description, device name, stable device ID, and exact path together. They must pass the returned
+`mount_id` to `run_command` and `start_process`; these tools never infer a device
+from the display alias. Their `cwd` is relative to the selected mount, and an empty
+value runs at that mount's root.
 
 Frontend checks are run with `cd web && npm test && npm run typecheck && npm run build`.
 Backend regression checks are run with `go test ./...`. Responsive and keyboard

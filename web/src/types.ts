@@ -25,6 +25,8 @@ export interface Mount {
   project_id: string;
   luna_id: string;
   luna_name: string;
+  alias: string;
+  description: string;
   path: string;
   read: boolean;
   write: boolean;

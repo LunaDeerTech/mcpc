@@ -7,7 +7,7 @@ import {
   Trash2,
   FolderOpen,
 } from "lucide-vue-next";
-import { computed, ref, onMounted, onBeforeUnmount } from "vue";
+import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   APIError,
@@ -27,6 +27,7 @@ import {
   initialPermissions,
   hasPermission,
   absolutePath,
+  mountAliasFromPath,
   platform,
   lunaStatus,
 } from "../format";
@@ -77,9 +78,22 @@ const statusMount = (m: Mount) => {
 const executeCount = computed(
   () => data.value?.mounts.filter((m) => m.execute).length || 0,
 );
+const aliasCounts = computed(() => {
+  const counts = new Map<string, number>();
+  for (const mount of data.value?.mounts || []) {
+    counts.set(mount.alias, (counts.get(mount.alias) || 0) + 1);
+  }
+  return counts;
+});
+const duplicateAlias = (mount: Mount) =>
+  (aliasCounts.value.get(mount.alias) || 0) > 1;
 const addOpen = ref(false),
   lunaID = ref(""),
   path = ref(""),
+  alias = ref(""),
+  description = ref(""),
+  aliasTouched = ref(false),
+  derivedAlias = ref(""),
   permissions = ref(initialPermissions()),
   pathError = ref(""),
   addError = ref(""),
@@ -87,9 +101,24 @@ const addOpen = ref(false),
 const selected = computed(() =>
   online.value.find((l) => l.id === lunaID.value),
 );
+watch(path, (value) => {
+  const next = mountAliasFromPath(value);
+  if (
+    !aliasTouched.value ||
+    !alias.value.trim() ||
+    alias.value === derivedAlias.value
+  ) {
+    alias.value = next;
+  }
+  derivedAlias.value = next;
+});
 function openAdd() {
   lunaID.value = online.value[0]?.id || "";
   path.value = "";
+  alias.value = "";
+  description.value = "";
+  aliasTouched.value = false;
+  derivedAlias.value = "";
   permissions.value = initialPermissions();
   pathError.value = "";
   addError.value = "";
@@ -116,6 +145,8 @@ async function submitAdd() {
     await addMount(id.value, {
       luna_id: lunaID.value,
       path: path.value.trim(),
+      alias: alias.value.trim() || mountAliasFromPath(path.value),
+      description: description.value.trim(),
       ...permissions.value,
     });
     addOpen.value = false;
@@ -129,19 +160,27 @@ async function submitAdd() {
   }
 }
 const editMount = ref<Mount | null>(null),
+  editAlias = ref(""),
+  editDescription = ref(""),
   editPermissions = ref(initialPermissions()),
   editError = ref(""),
   editBusy = ref(false),
   removeOpen = ref(false);
 const editChanged = computed(
   () =>
-    editMount.value &&
-    (["read", "write", "execute", "http_fetch"] as const).some(
-      (k) => editPermissions.value[k] !== editMount.value![k],
+    Boolean(
+      editMount.value &&
+        (editAlias.value !== editMount.value.alias ||
+          editDescription.value !== editMount.value.description ||
+          (["read", "write", "execute", "http_fetch"] as const).some(
+            (k) => editPermissions.value[k] !== editMount.value![k],
+          )),
     ),
 );
 function openEdit(m: Mount) {
   editMount.value = m;
+  editAlias.value = m.alias;
+  editDescription.value = m.description;
   editPermissions.value = {
     read: m.read,
     write: m.write,
@@ -156,9 +195,13 @@ async function saveEdit() {
   editBusy.value = true;
   editError.value = "";
   try {
-    await updateMount(id.value, editMount.value.id, editPermissions.value);
+    await updateMount(id.value, editMount.value.id, {
+      alias: editAlias.value.trim(),
+      description: editDescription.value.trim(),
+      ...editPermissions.value,
+    });
     editMount.value = null;
-    show("权限已保存", "success");
+    show("挂载信息已保存", "success");
     await refresh();
   } catch (cause) {
     editError.value =
@@ -335,11 +378,24 @@ function closeBrowse() {
             <tbody>
               <tr v-for="mount in data.mounts" :key="mount.id">
                 <td class="name-cell">
-                  <ValueField :value="mount.path" label="路径" /><RouterLink
+                  <strong class="mount-alias">{{ mount.alias }}</strong>
+                  <small v-if="duplicateAlias(mount)" class="mount-duplicate-note"
+                    >别名重复，请以设备和路径区分</small
+                  >
+                  <p v-if="mount.description" class="mount-description">
+                    {{ mount.description }}
+                  </p>
+                  <RouterLink
                     class="text-link"
                     :to="`/lunas/${mount.luna_id}`"
                     >{{ mount.luna_name }}</RouterLink
-                  >
+                  ><small v-if="duplicateAlias(mount)" class="mount-device-id"
+                    >设备 ID · <code>{{ mount.luna_id }}</code></small
+                  ><ValueField
+                    :value="mount.path"
+                    label="路径"
+                    :full="duplicateAlias(mount)"
+                  />
                   <details class="mount-diagnostics">
                     <summary>挂载信息</summary>
                     <p>
@@ -373,7 +429,7 @@ function closeBrowse() {
                       class="button secondary small"
                       @click="openEdit(mount)"
                     >
-                      权限
+                      编辑
                     </button>
                   </div>
                 </td>
@@ -448,6 +504,29 @@ function closeBrowse() {
             {{ pathError }}
           </p>
         </div>
+        <div class="field">
+          <label for="mount-alias">显示别名</label
+          ><input
+            id="mount-alias"
+            v-model="alias"
+            maxlength="80"
+            placeholder="例如：runtime"
+            :disabled="saving || !online.length"
+            @input="aliasTouched = true"
+          /><small>供 AI 和项目成员识别，不是设备上的实际路径。</small>
+        </div>
+        <div class="field">
+          <label for="mount-description">目录功能描述</label
+          ><textarea
+            id="mount-description"
+            v-model="description"
+            maxlength="500"
+            rows="3"
+            placeholder="例如：运行时构建、启动服务和执行测试的目录。"
+            :disabled="saving || !online.length"
+          ></textarea
+          ><small>说明这个目录的用途，帮助 AI 选择正确的挂载。</small>
+        </div>
         <PermissionFields
           v-model="permissions"
           :disabled="saving || !online.length"
@@ -483,7 +562,7 @@ function closeBrowse() {
     >
     <AppModal
       :open="Boolean(editMount) && !removeOpen"
-      title="管理挂载权限"
+      title="编辑挂载"
       wide
       :busy="editBusy"
       @close="editMount = null"
@@ -495,6 +574,26 @@ function closeBrowse() {
             <summary>挂载 ID</summary>
             <ValueField :value="editMount.id" label="ID" />
           </details>
+        </div>
+        <div class="field">
+          <label for="edit-mount-alias">显示别名</label
+          ><input
+            id="edit-mount-alias"
+            v-model="editAlias"
+            maxlength="80"
+            :disabled="editBusy"
+          /><small>供 AI 和项目成员识别，不是设备上的实际路径。</small>
+        </div>
+        <div class="field">
+          <label for="edit-mount-description">目录功能描述</label
+          ><textarea
+            id="edit-mount-description"
+            v-model="editDescription"
+            maxlength="500"
+            rows="3"
+            placeholder="说明这个目录的用途，帮助 AI 选择正确的挂载。"
+            :disabled="editBusy"
+          ></textarea>
         </div>
         <PermissionFields v-model="editPermissions" :disabled="editBusy" />
         <p v-if="!hasPermission(editPermissions)" class="notice">
@@ -531,7 +630,7 @@ function closeBrowse() {
             :disabled="editBusy || !editChanged"
             @click="saveEdit"
           >
-            {{ editBusy ? "保存中…" : "保存权限" }}
+            {{ editBusy ? "保存中…" : "保存更改" }}
           </button>
         </div></template
       ></AppModal
@@ -542,6 +641,13 @@ function closeBrowse() {
       :busy="editBusy"
       @close="removeOpen = false"
       ><p>将从当前项目中移除此目录关联，不会删除电脑上的文件。</p>
+      <p class="delete-target">{{ editMount?.alias }}</p>
+      <RouterLink
+        v-if="editMount"
+        class="text-link"
+        :to="`/lunas/${editMount.luna_id}`"
+        >{{ editMount.luna_name }}</RouterLink
+      >
       <ValueField v-if="editMount" :value="editMount.path" label="路径" />
       <p v-if="editError" class="form-error" role="alert">{{ editError }}</p>
       <template #footer
@@ -551,7 +657,7 @@ function closeBrowse() {
             :disabled="editBusy"
             @click="removeOpen = false"
           >
-            返回权限设置</button
+            返回编辑</button
           ><button class="button danger" :disabled="editBusy" @click="remove">
             {{ editBusy ? "移除中…" : "确认移除" }}
           </button>

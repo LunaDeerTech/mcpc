@@ -35,7 +35,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.1.1"
+const defaultVersion = "0.2.0"
 
 type Config struct {
 	ListenAddr       string
@@ -525,14 +525,14 @@ type moveArgs struct {
 type commandArgs struct {
 	MountID string            `json:"mount_id" jsonschema:"stable mount UUID"`
 	Command string            `json:"command" jsonschema:"shell command; high risk"`
-	CWD     string            `json:"cwd,omitempty"`
+	CWD     string            `json:"cwd,omitempty" jsonschema:"path relative to the selected mount; empty means the mount root"`
 	Env     map[string]string `json:"env,omitempty"`
 	Timeout int               `json:"timeout_seconds,omitempty"`
 }
 type startArgs struct {
 	MountID string            `json:"mount_id" jsonschema:"stable mount UUID"`
 	Command string            `json:"command" jsonschema:"long-running shell command; high risk"`
-	CWD     string            `json:"cwd,omitempty"`
+	CWD     string            `json:"cwd,omitempty" jsonschema:"path relative to the selected mount; empty means the mount root"`
 	Env     map[string]string `json:"env,omitempty"`
 	PortEnv string            `json:"port_env,omitempty"`
 }
@@ -571,7 +571,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 	// Stateless requests have one server, so a small context-aware dispatcher is
 	// sufficient and keeps project routing out of tool arguments.
 	_ = claims
-	addToolWithProject(server, projectID, claims, "list_mounts", "List authorized project mounts", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, _ struct{}) (any, error) {
+	addToolWithProject(server, projectID, claims, "list_mounts", "List authorized project mounts before selecting a mount_id. Never select by alias alone: compare display_name (the user-defined alias), description, luna_name, luna_id, and path to disambiguate mounts, then use the returned mount_id for every operation.", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, _ struct{}) (any, error) {
 		if c == nil || !c.Scopes["files.read"] {
 			return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant files.read"}
 		}
@@ -581,7 +581,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 		}
 		out := make([]map[string]any, 0, len(mounts))
 		for _, m := range mounts {
-			out = append(out, map[string]any{"mount_id": m.ID, "luna_id": m.LunaID, "luna_name": m.LunaName, "path": m.Path, "display_name": m.LunaName + ":" + m.Path, "read": m.CanRead, "write": m.CanWrite, "execute": m.CanExec, "http_fetch": m.CanHTTP, "online": s.broker.Online(m.LunaID)})
+			out = append(out, map[string]any{"mount_id": m.ID, "display_name": m.Alias, "description": m.Description, "luna_id": m.LunaID, "luna_name": m.LunaName, "path": m.Path, "read": m.CanRead, "write": m.CanWrite, "execute": m.CanExec, "http_fetch": m.CanHTTP, "online": s.broker.Online(m.LunaID)})
 		}
 		return map[string]any{"project_id": p, "mounts": out}, nil
 	})
@@ -615,10 +615,10 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 	addToolWithProject(server, projectID, claims, "delete_path", "Delete a path from a mount; high risk", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "delete_path", "files.write", protocol.PathRequest{Path: in.Path})
 	})
-	addToolWithProject(server, projectID, claims, "run_command", "Run a non-interactive shell command; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in commandArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "run_command", "Run a non-interactive shell command in the selected mount; cwd is relative to that mount and empty means the mount root; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in commandArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "run_command", "commands.execute", protocol.RunCommandRequest{Command: in.Command, CWD: in.CWD, Env: in.Env, Timeout: in.Timeout})
 	})
-	addToolWithProject(server, projectID, claims, "start_process", "Start a managed process and allocate a loopback PORT; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in startArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "start_process", "Start a managed process in the selected mount and allocate a loopback PORT; cwd is relative to that mount and empty means the mount root; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in startArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "start_process", "commands.execute", protocol.StartProcessRequest{Command: in.Command, CWD: in.CWD, Env: in.Env, PortEnv: in.PortEnv})
 	})
 	addToolWithProject(server, projectID, claims, "list_processes", "List managed processes for a mount", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in mountArgs) (any, error) {
@@ -1173,12 +1173,14 @@ func (s *Server) listMounts(w http.ResponseWriter, r *http.Request) {
 }
 
 type mountRequest struct {
-	LunaID    string `json:"luna_id"`
-	Path      string `json:"path"`
-	Read      bool   `json:"read"`
-	Write     bool   `json:"write"`
-	Execute   bool   `json:"execute"`
-	HTTPFetch bool   `json:"http_fetch"`
+	LunaID      string  `json:"luna_id"`
+	Path        string  `json:"path"`
+	Alias       *string `json:"alias"`
+	Description *string `json:"description"`
+	Read        bool    `json:"read"`
+	Write       bool    `json:"write"`
+	Execute     bool    `json:"execute"`
+	HTTPFetch   bool    `json:"http_fetch"`
 }
 
 func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
@@ -1215,7 +1217,14 @@ func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(response.Payload, &validation) == nil && filepath.IsAbs(validation.CanonicalMountPath) {
 		path = filepath.Clean(validation.CanonicalMountPath)
 	}
-	mount, err := s.store.AddMount(projectID, req.LunaID, path, req.Read || (!req.Write && !req.Execute && !req.HTTPFetch), req.Write, req.Execute, req.HTTPFetch)
+	alias, description := "", ""
+	if req.Alias != nil {
+		alias = *req.Alias
+	}
+	if req.Description != nil {
+		description = *req.Description
+	}
+	mount, err := s.store.AddMountWithMetadata(projectID, req.LunaID, path, alias, description, req.Read || (!req.Write && !req.Execute && !req.HTTPFetch), req.Write, req.Execute, req.HTTPFetch)
 	if err != nil {
 		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
@@ -1234,7 +1243,14 @@ func (s *Server) updateMount(w http.ResponseWriter, r *http.Request) {
 		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "mount not found"})
 		return
 	}
-	if err := s.store.UpdateMountPermissions(mount.ID, req.Read, req.Write, req.Execute, req.HTTPFetch); err != nil {
+	alias, description := mount.Alias, mount.Description
+	if req.Alias != nil {
+		alias = *req.Alias
+	}
+	if req.Description != nil {
+		description = *req.Description
+	}
+	if err := s.store.UpdateMount(mount.ID, alias, description, req.Read, req.Write, req.Execute, req.HTTPFetch); err != nil {
 		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

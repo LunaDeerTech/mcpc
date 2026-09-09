@@ -6,6 +6,7 @@ import {
   initialPermissions,
   hasPermission,
   absolutePath,
+  mountAliasFromPath,
 } from "../src/format";
 describe("display contracts", () => {
   it("never displays missing, invalid or Go zero dates as a historical connection", () => {
@@ -44,5 +45,11 @@ describe("display contracts", () => {
     expect(absolutePath("/workspace", "linux")).toBe(true);
     expect(absolutePath("workspace", "linux")).toBe(false);
     expect(absolutePath("C:\\workspace", "windows")).toBe(true);
+  });
+  it("derives mount aliases from path endings", () => {
+    expect(mountAliasFromPath("/data/runtime")).toBe("runtime");
+    expect(mountAliasFromPath("/data/proj-src/")).toBe("proj-src");
+    expect(mountAliasFromPath("/")).toBe("root");
+    expect(mountAliasFromPath("")).toBe("");
   });
 });

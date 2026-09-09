@@ -72,3 +72,9 @@ export function absolutePath(value: string, os?: string) {
     ? /^(?:[a-z]:[\\/]|\\\\)/i.test(value.trim())
     : value.trim().startsWith("/");
 }
+export function mountAliasFromPath(value: string): string {
+  const normalized = value.trim().replace(/[\\/]+$/, "");
+  if (!normalized) return value.trim() ? "root" : "";
+  const segments = normalized.split(/[\\/]/).filter(Boolean);
+  return segments[segments.length - 1] || "root";
+}

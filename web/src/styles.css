@@ -789,6 +789,47 @@ select:disabled {
   font-size: 12px;
   margin-top: 8px;
 }
+.mount-alias {
+  display: block;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.mount-description {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.mount-duplicate-note {
+  display: block;
+  color: #b54708;
+  font-size: 12px;
+  line-height: 18px;
+  margin-top: 4px;
+}
+.name-cell > .text-link {
+  display: inline-block;
+  margin-top: 8px;
+}
+.mount-device-id {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.mount-device-id code {
+  color: inherit;
+  font-size: inherit;
+}
+.name-cell > .value-field {
+  margin-top: 4px;
+}
 .mount-diagnostics > summary {
   display: inline-block;
 }
@@ -823,6 +864,12 @@ select:disabled {
   white-space: nowrap;
   min-width: 0;
   color: #475467;
+}
+.value-field.full summary code {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
 }
 .value-expand {
   color: #175cd3;

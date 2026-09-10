@@ -68,6 +68,7 @@ describe("display contracts", () => {
     expect(fileSize(1536)).toBe("1.5 KB");
     expect(duration(1250)).toBe("1.25 s");
     expect(auditCategory("discovery")).toBe("能力发现");
+    expect(auditCategory("oauth")).toBe("OAuth");
     expect(auditOutcome("error")).toEqual({ label: "失败", tone: "danger" });
   });
 });

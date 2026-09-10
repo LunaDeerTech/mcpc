@@ -72,6 +72,7 @@ export function auditCategory(value: string): string {
         discovery: "能力发现",
         notification: "通知",
         protocol: "其他协议",
+        oauth: "OAuth",
       } as Record<string, string>
     )[value] || "其他协议"
   );

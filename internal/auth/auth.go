@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -24,6 +26,8 @@ const (
 	SessionCookie = "mcpc_session"
 	CSRFHeader    = "X-CSRF-Token"
 	CSRFForm      = "csrf_token"
+
+	refreshTokenGracePeriod = 2 * time.Minute
 )
 
 var allowedScopes = map[string]bool{
@@ -50,6 +54,35 @@ type Claims struct {
 	Resource string
 	Scopes   map[string]bool
 	Expires  time.Time
+}
+
+// OAuthDiagnostic carries an internal classification alongside the standard
+// OAuth response. It is intentionally kept out of the wire response so that
+// clients still receive interoperable error codes such as server_error.
+type OAuthDiagnostic struct {
+	Code string
+}
+
+type oauthDiagnosticKey struct{}
+
+func NewOAuthDiagnostic() *OAuthDiagnostic {
+	return &OAuthDiagnostic{}
+}
+
+func WithOAuthDiagnostic(r *http.Request, diagnostic *OAuthDiagnostic) *http.Request {
+	if diagnostic == nil {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), oauthDiagnosticKey{}, diagnostic))
+}
+
+func markOAuthDiagnostic(r *http.Request, code string) {
+	if r == nil || code == "" {
+		return
+	}
+	if diagnostic, ok := r.Context().Value(oauthDiagnosticKey{}).(*OAuthDiagnostic); ok && diagnostic.Code == "" {
+		diagnostic.Code = code
+	}
 }
 
 func New(s *store.Store, publicURL, adminSecret string) (*Service, error) {
@@ -134,6 +167,23 @@ func JSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func noStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+}
+
+func tooManyRequests(w http.ResponseWriter, retryAfter time.Duration) {
+	seconds := int(retryAfter / time.Second)
+	if retryAfter%time.Second != 0 {
+		seconds++
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
+	JSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_requests"})
 }
 
 func (a *Service) Login(w http.ResponseWriter, r *http.Request) {
@@ -387,8 +437,9 @@ type clientMetadata struct {
 }
 
 func (a *Service) RegisterClient(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	if !a.allowRate(remoteKey(r, "register"), 20, time.Hour) {
-		JSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_requests"})
+		tooManyRequests(w, time.Hour)
 		return
 	}
 	var meta clientMetadata
@@ -404,6 +455,7 @@ func (a *Service) RegisterClient(w http.ResponseWriter, r *http.Request) {
 	metaJSON, _ := json.Marshal(meta)
 	_, err := a.Store.DB().Exec(`INSERT INTO oauth_clients(id,client_id,metadata_json,created_at) VALUES(?,?,?,?)`, uuid.NewString(), clientID, metaJSON, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
+		markOAuthDiagnostic(r, "database_error")
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "registration_failed"})
 		return
 	}
@@ -434,6 +486,7 @@ func validRedirects(redirects []string) bool {
 }
 
 func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	allowed := a.allowRate(remoteKey(r, "authorize"), 30, 5*time.Minute)
 	q := r.URL.Query()
 	if r.Method == http.MethodPost {
@@ -455,6 +508,7 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !allowed {
+		w.Header().Set("Retry-After", "300")
 		a.consentError(w, r, q, "rate_limited")
 		return
 	}
@@ -498,6 +552,7 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 			// successful password submission is nevertheless authenticated for
 			// this one authorization transaction.
 			if err := a.createSession(w); err != nil {
+				markOAuthDiagnostic(r, "database_error")
 				a.consentError(w, r, q, "server_error")
 				return
 			}
@@ -645,6 +700,7 @@ func (a *Service) issueAuthorizationCode(w http.ResponseWriter, r *http.Request,
 	expires := time.Now().UTC().Add(5 * time.Minute)
 	_, err = a.Store.DB().Exec(`INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,resource,scope,code_challenge,expires_at) VALUES(?,?,?,?,?,?,?)`, store.HashSecret(code), q.Get("client_id"), q.Get("redirect_uri"), resource, scope, q.Get("code_challenge"), expires.Format(time.RFC3339Nano))
 	if err != nil {
+		markOAuthDiagnostic(r, "database_error")
 		a.consentError(w, r, q, "server_error")
 		return
 	}
@@ -667,16 +723,17 @@ func (a *Service) renderConsent(w http.ResponseWriter, r *http.Request, q url.Va
 }
 
 func (a *Service) Token(w http.ResponseWriter, r *http.Request) {
-	if !a.allowRate(remoteKey(r, "token"), 60, 5*time.Minute) {
-		JSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_requests"})
-		return
-	}
+	noStore(w)
 	if r.Method != http.MethodPost {
 		JSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "invalid_request"})
 		return
 	}
 	if err := r.ParseForm(); err != nil {
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+	if !a.allowRate(tokenRateKey(r), 60, 5*time.Minute) {
+		tooManyRequests(w, 5*time.Minute)
 		return
 	}
 	switch r.FormValue("grant_type") {
@@ -697,7 +754,16 @@ func (a *Service) exchangeCode(w http.ResponseWriter, r *http.Request) {
 	}
 	var clientID, redirectURI, resource, scope, challenge, expires, used string
 	err := a.Store.DB().QueryRow(`SELECT client_id,redirect_uri,resource,scope,code_challenge,expires_at,used_at FROM oauth_codes WHERE code_hash=?`, store.HashSecret(raw)).Scan(&clientID, &redirectURI, &resource, &scope, &challenge, &expires, &used)
-	if err != nil || used != "" || !future(expires) || clientID != r.FormValue("client_id") || redirectURI != r.FormValue("redirect_uri") || !verifyPKCE(r.FormValue("code_verifier"), challenge) {
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		} else {
+			markOAuthDiagnostic(r, "database_error")
+			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		}
+		return
+	}
+	if used != "" || !future(expires) || clientID != r.FormValue("client_id") || redirectURI != r.FormValue("redirect_uri") || !verifyPKCE(r.FormValue("code_verifier"), challenge) {
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
 	}
@@ -707,16 +773,23 @@ func (a *Service) exchangeCode(w http.ResponseWriter, r *http.Request) {
 	}
 	result, updateErr := a.Store.DB().Exec(`UPDATE oauth_codes SET used_at=? WHERE code_hash=? AND used_at=''`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw))
 	if updateErr != nil {
+		markOAuthDiagnostic(r, "database_error")
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		markOAuthDiagnostic(r, "database_error")
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	if affected != 1 {
 		// A concurrent exchange may have consumed this one-time code between
 		// the validation query and the conditional update.
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
 	}
-	a.issueTokens(w, clientID, resource, scope)
+	a.issueTokens(w, clientID, resource, scope, r)
 }
 
 func verifyPKCE(verifier, challenge string) bool {
@@ -732,7 +805,8 @@ func future(raw string) bool {
 	return err == nil && t.After(time.Now().UTC())
 }
 
-func (a *Service) issueTokens(w http.ResponseWriter, clientID, resource, scope string) {
+func (a *Service) issueTokens(w http.ResponseWriter, clientID, resource, scope string, requests ...*http.Request) {
+	noStore(w)
 	access, err := randomToken(32)
 	if err != nil {
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
@@ -746,44 +820,117 @@ func (a *Service) issueTokens(w http.ResponseWriter, clientID, resource, scope s
 	now := time.Now().UTC()
 	_, err = a.Store.DB().Exec(`INSERT INTO oauth_tokens(token_hash,token_type,client_id,resource,scope,expires_at,refresh_hash,refresh_expires_at) VALUES(?,?,?,?,?,?,?,?)`, store.HashSecret(access), "Bearer", clientID, resource, scope, now.Add(15*time.Minute).Format(time.RFC3339Nano), store.HashSecret(refresh), now.Add(30*24*time.Hour).Format(time.RFC3339Nano))
 	if err != nil {
+		if len(requests) > 0 {
+			markOAuthDiagnostic(requests[0], "database_error")
+		}
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
 	JSON(w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": 900, "refresh_token": refresh, "scope": scope})
 }
 
 func (a *Service) refreshToken(w http.ResponseWriter, r *http.Request) {
 	raw := r.FormValue("refresh_token")
-	var tokenHash, clientID, resource, scope, expires, refreshExpires, revoked string
-	err := a.Store.DB().QueryRow(`SELECT token_hash,client_id,resource,scope,expires_at,refresh_expires_at,revoked_at FROM oauth_tokens WHERE refresh_hash=?`, store.HashSecret(raw)).Scan(&tokenHash, &clientID, &resource, &scope, &expires, &refreshExpires, &revoked)
-	if err != nil || revoked != "" || !future(refreshExpires) || (r.FormValue("client_id") != "" && r.FormValue("client_id") != clientID) {
+	refreshHash := store.HashSecret(raw)
+	var tokenHash, clientID, resource, scope, expires, refreshExpires, graceUntil, revoked string
+	err := a.Store.DB().QueryRow(`SELECT token_hash,client_id,resource,scope,expires_at,refresh_expires_at,refresh_grace_until,revoked_at FROM oauth_tokens WHERE refresh_hash=?`, refreshHash).Scan(&tokenHash, &clientID, &resource, &scope, &expires, &refreshExpires, &graceUntil, &revoked)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		} else {
+			markOAuthDiagnostic(r, "database_error")
+			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		}
+		return
+	}
+	if !future(refreshExpires) || (r.FormValue("client_id") != "" && r.FormValue("client_id") != clientID) {
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
 	}
-	result, updateErr := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at=''`, time.Now().UTC().Format(time.RFC3339Nano), tokenHash)
+	if revoked != "" {
+		if !future(graceUntil) {
+			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			return
+		}
+		// A retry of the just-rotated token is safe for a short window. This
+		// covers concurrent refreshes and a lost response without making the
+		// refresh token permanently reusable.
+		a.issueTokens(w, clientID, resource, scope, r)
+		return
+	}
+	now := time.Now().UTC()
+	result, updateErr := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=?,refresh_grace_until=? WHERE token_hash=? AND revoked_at=''`, now.Format(time.RFC3339Nano), now.Add(refreshTokenGracePeriod).Format(time.RFC3339Nano), tokenHash)
 	if updateErr != nil {
+		markOAuthDiagnostic(r, "database_error")
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		// Refresh tokens rotate and are single-use. Do not issue a second token
-		// if another request won the conditional revoke race.
+	affected, err := result.RowsAffected()
+	if err != nil {
+		markOAuthDiagnostic(r, "database_error")
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	if affected != 1 {
+		// Another request may have won the conditional rotation race. Re-read
+		// the row and honor the same short retry grace if it did.
+		active, graceErr := a.refreshGraceActive(refreshHash, clientID)
+		if graceErr != nil {
+			markOAuthDiagnostic(r, "database_error")
+			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+			return
+		}
+		if active {
+			a.issueTokens(w, clientID, resource, scope, r)
+			return
+		}
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
 	}
-	a.issueTokens(w, clientID, resource, scope)
+	a.issueTokens(w, clientID, resource, scope, r)
+}
+
+func (a *Service) refreshGraceActive(refreshHash, expectedClientID string) (bool, error) {
+	var clientID, refreshExpires, graceUntil, revoked string
+	err := a.Store.DB().QueryRow(`SELECT client_id,refresh_expires_at,refresh_grace_until,revoked_at FROM oauth_tokens WHERE refresh_hash=?`, refreshHash).Scan(&clientID, &refreshExpires, &graceUntil, &revoked)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return clientID == expectedClientID && revoked != "" && future(refreshExpires) && future(graceUntil), nil
+}
+
+func tokenRateKey(r *http.Request) string {
+	clientID := strings.TrimSpace(r.FormValue("client_id"))
+	refresh := strings.TrimSpace(r.FormValue("refresh_token"))
+	if clientID == "" && refresh == "" {
+		return remoteKey(r, "token")
+	}
+	key := "token"
+	if clientID != "" {
+		key += ":client:" + store.HashSecret(clientID)
+	}
+	if refresh != "" {
+		key += ":refresh:" + store.HashSecret(refresh)
+	}
+	return key
 }
 
 func (a *Service) Revoke(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	if !a.allowRate(remoteKey(r, "revoke"), 60, 5*time.Minute) {
-		JSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_requests"})
+		tooManyRequests(w, 5*time.Minute)
 		return
 	}
 	raw := r.FormValue("token")
 	if raw != "" {
-		_, _ = a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=? WHERE token_hash=? OR refresh_hash=?`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw), store.HashSecret(raw))
+		if _, err := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=?,refresh_grace_until='' WHERE token_hash=? OR refresh_hash=?`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw), store.HashSecret(raw)); err != nil {
+			markOAuthDiagnostic(r, "database_error")
+			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -792,7 +939,7 @@ func (a *Service) Revoke(w http.ResponseWriter, r *http.Request) {
 // authorization code issued for a project resource.
 func (a *Service) RevokeResourceTokens(resource string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=? WHERE resource=? AND revoked_at=''`, now, resource); err != nil {
+	if _, err := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=CASE WHEN revoked_at='' THEN ? ELSE revoked_at END,refresh_grace_until='' WHERE resource=?`, now, resource); err != nil {
 		return err
 	}
 	_, err := a.Store.DB().Exec(`UPDATE oauth_codes SET used_at=? WHERE resource=? AND used_at=''`, now, resource)

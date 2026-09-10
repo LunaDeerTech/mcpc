@@ -12,6 +12,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -38,7 +39,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.2.1"
+const defaultVersion = "0.2.3"
 
 type Config struct {
 	ListenAddr       string
@@ -150,6 +151,7 @@ func (s *Server) routes() http.Handler {
 			next.ServeHTTP(w, req)
 		})
 	})
+	r.Use(s.oauthAuditMiddleware)
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok\n")
@@ -405,10 +407,163 @@ func (s *Server) serveFrontend(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DB().PingContext(r.Context()); err != nil {
-		auth.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+		auth.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "version": s.cfg.Version})
 		return
 	}
-	auth.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	auth.JSON(w, http.StatusOK, map[string]string{"status": "ready", "version": s.cfg.Version})
+}
+
+const auditCategoryOAuth = "oauth"
+
+type oauthAuditWriter struct {
+	http.ResponseWriter
+	status int
+	body   bytes.Buffer
+}
+
+func (w *oauthAuditWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *oauthAuditWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	original := p
+	if w.body.Len() < 4096 {
+		remaining := 4096 - w.body.Len()
+		if len(p) > remaining {
+			p = p[:remaining]
+		}
+		_, _ = w.body.Write(p)
+	}
+	return w.ResponseWriter.Write(original)
+}
+
+func (w *oauthAuditWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (s *Server) oauthAuditMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isOAuthAuditEndpoint(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		started := time.Now()
+		diagnostic := auth.NewOAuthDiagnostic()
+		r = auth.WithOAuthDiagnostic(r, diagnostic)
+		recorder := &oauthAuditWriter{ResponseWriter: w}
+		next.ServeHTTP(recorder, r)
+		status := recorder.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+
+		grantType := r.Form.Get("grant_type")
+		if grantType == "" {
+			grantType = r.URL.Query().Get("grant_type")
+		}
+		clientID := r.Form.Get("client_id")
+		if clientID == "" {
+			clientID = r.URL.Query().Get("client_id")
+		}
+		code, hasError := oauthAuditError(status, recorder.body.Bytes(), recorder.Header().Get("Location"))
+		if diagnostic.Code != "" {
+			code = safeAuditValue(diagnostic.Code)
+			hasError = true
+		}
+		outcome := "ok"
+		if hasError {
+			outcome = "error"
+		}
+		requestID := safeAuditValue(middleware.GetReqID(r.Context()))
+		if requestID == "" {
+			requestID = safeAuditValue(r.Header.Get("X-Request-ID"))
+		}
+		clientIDHash := ""
+		if clientID != "" {
+			clientIDHash = store.HashSecret(clientID)
+		}
+		duration := time.Since(started)
+		record := store.AuditRecord{
+			Method:       r.Method,
+			Category:     auditCategoryOAuth,
+			Outcome:      outcome,
+			Code:         code,
+			Duration:     duration,
+			RequestID:    requestID,
+			Endpoint:     r.URL.Path,
+			GrantType:    safeAuditValue(grantType),
+			ClientIDHash: clientIDHash,
+			HTTPStatus:   status,
+		}
+		log.Printf("oauth request_id=%s endpoint=%s grant_type=%s client_id_hash=%s status=%d outcome=%s code=%s duration_ms=%d", requestIDOrDash(requestID), r.URL.Path, safeAuditValue(grantType), clientIDHashOrDash(clientIDHash), status, outcome, safeAuditValue(code), duration.Milliseconds())
+		if err := s.store.RecordOAuthEvent(record); err != nil {
+			log.Printf("oauth audit persistence failed request_id=%s endpoint=%s error=%v", requestIDOrDash(requestID), r.URL.Path, err)
+		}
+	})
+}
+
+func isOAuthAuditEndpoint(path string) bool {
+	switch path {
+	case "/oauth/authorize", "/oauth/register", "/oauth/token", "/oauth/revoke":
+		return true
+	default:
+		return false
+	}
+}
+
+func oauthAuditError(status int, body []byte, location string) (string, bool) {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &payload) == nil && payload.Error != "" {
+		return safeAuditValue(payload.Error), true
+	}
+	if location != "" {
+		if parsed, err := url.Parse(location); err == nil {
+			if code := parsed.Query().Get("error"); code != "" {
+				return safeAuditValue(code), true
+			}
+		}
+	}
+	if status >= http.StatusBadRequest {
+		return "http_" + strconv.Itoa(status), true
+	}
+	return "", false
+}
+
+func safeAuditValue(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) > 128 {
+		value = value[:128]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, value)
+}
+
+func requestIDOrDash(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
+}
+
+func clientIDHashOrDash(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
 }
 
 func (s *Server) allowAgentRate(r *http.Request, prefix string, max int, window time.Duration) bool {
@@ -496,7 +651,7 @@ func auditCategory(method string) string {
 
 func validAuditCategory(category string) bool {
 	switch category {
-	case auditCategoryBusiness, auditCategoryHandshake, auditCategoryDiscovery, auditCategoryNotification, auditCategoryProtocol:
+	case auditCategoryBusiness, auditCategoryHandshake, auditCategoryDiscovery, auditCategoryNotification, auditCategoryProtocol, auditCategoryOAuth:
 		return true
 	default:
 		return false

@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/LunaDeerTech/mcpc/internal/store"
 )
@@ -80,6 +82,9 @@ func TestAuthorizationPKCEAndResourceBinding(t *testing.T) {
 		t.Fatalf("missing code redirect: %s", location)
 	}
 	code, _ := url.Parse(location)
+	if code.Query().Get("state") != "state" || code.Query().Get("iss") != svc.Issuer {
+		t.Fatalf("OAuth callback must preserve state and iss: %s", location)
+	}
 	tokenForm := url.Values{"grant_type": {"authorization_code"}, "client_id": {client.ClientID}, "redirect_uri": {"http://localhost:8765/callback"}, "code": {code.Query().Get("code")}, "code_verifier": {verifier}, "resource": {"https://mcpc.example.com/mcp/" + project.ID}}
 	tokenReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokenForm.Encode()))
 	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -87,6 +92,9 @@ func TestAuthorizationPKCEAndResourceBinding(t *testing.T) {
 	svc.Token(token, tokenReq)
 	if token.Code != http.StatusOK {
 		t.Fatalf("token: %d %s", token.Code, token.Body.String())
+	}
+	if token.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("token response must not be cached: %q", token.Header().Get("Cache-Control"))
 	}
 	var tokenPayload map[string]any
 	data, _ := io.ReadAll(token.Body)
@@ -116,8 +124,211 @@ func TestAuthorizationPKCEAndResourceBinding(t *testing.T) {
 	oldRefreshReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refreshForm.Encode()))
 	oldRefreshReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	svc.Token(oldRefresh, oldRefreshReq)
-	if oldRefresh.Code != http.StatusBadRequest {
-		t.Fatalf("refresh token should rotate, got %d %s", oldRefresh.Code, oldRefresh.Body.String())
+	if oldRefresh.Code != http.StatusOK {
+		t.Fatalf("refresh token retry grace should succeed, got %d %s", oldRefresh.Code, oldRefresh.Body.String())
+	}
+	if _, err := db.DB().Exec(`UPDATE oauth_tokens SET refresh_grace_until=? WHERE refresh_hash=?`, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano), store.HashSecret(refresh)); err != nil {
+		t.Fatal(err)
+	}
+	expiredGrace := httptest.NewRecorder()
+	expiredGraceReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refreshForm.Encode()))
+	expiredGraceReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(expiredGrace, expiredGraceReq)
+	if expiredGrace.Code != http.StatusBadRequest || !strings.Contains(expiredGrace.Body.String(), `"invalid_grant"`) {
+		t.Fatalf("expired refresh grace should fail with invalid_grant: %d %s", expiredGrace.Code, expiredGrace.Body.String())
+	}
+	if expiredGrace.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("invalid_grant response must not be cached: %q", expiredGrace.Header().Get("Cache-Control"))
+	}
+}
+
+func TestConcurrentRefreshRequestsBothSucceed(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "http://127.0.0.1:18180", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initial := httptest.NewRecorder()
+	svc.issueTokens(initial, "client", "http://127.0.0.1:18180/mcp/project", "files.read")
+	var payload struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(initial.Body.Bytes(), &payload); err != nil || payload.RefreshToken == "" {
+		t.Fatalf("initial token response: %s", initial.Body.String())
+	}
+
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {payload.RefreshToken}, "client_id": {"client"}}
+	recorders := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+	var wg sync.WaitGroup
+	for i := range recorders {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			svc.Token(recorders[i], req)
+		}(i)
+	}
+	wg.Wait()
+	for i, recorder := range recorders {
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("concurrent refresh %d: %d %s", i, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestCIMDClientCallbackAndCodeExchange(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	project, err := db.CreateProject("CIMD project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(db, "https://mcpc.example.com", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientID := "https://chatgpt.com/backend-api/cimd-client"
+	redirectURI := "https://chatgpt.com/connector_platform/oauth/callback"
+	verifier := "cimd-verifier-abcdefghijklmnopqrstuvwxyz"
+	sum := sha256.Sum256([]byte(verifier))
+	params := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"scope":                 {"files.read"},
+		"resource":              {svc.ProjectResource(project.ID)},
+		"code_challenge":        {base64.RawURLEncoding.EncodeToString(sum[:])},
+		"code_challenge_method": {"S256"},
+		"state":                 {"cimd-state"},
+	}
+	form := url.Values{}
+	for key, values := range params {
+		form[key] = values
+	}
+	form.Set("password", "secret")
+	callback := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Authorization(callback, request)
+	if callback.Code != http.StatusFound {
+		t.Fatalf("CIMD authorization: %d %s", callback.Code, callback.Body.String())
+	}
+	location, err := url.Parse(callback.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if location.Query().Get("state") != "cimd-state" || location.Query().Get("iss") != svc.Issuer || location.Query().Get("code") == "" {
+		t.Fatalf("CIMD callback lost OAuth parameters: %s", callback.Header().Get("Location"))
+	}
+
+	tokenForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"redirect_uri":  {redirectURI},
+		"code":          {location.Query().Get("code")},
+		"code_verifier": {verifier},
+		"resource":      {svc.ProjectResource(project.ID)},
+	}
+	token := httptest.NewRecorder()
+	tokenRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokenForm.Encode()))
+	tokenRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(token, tokenRequest)
+	if token.Code != http.StatusOK {
+		t.Fatalf("CIMD code exchange: %d %s", token.Code, token.Body.String())
+	}
+}
+
+func TestRevokeImmediatelyDisablesRefreshGrace(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "http://127.0.0.1:18180", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initial := httptest.NewRecorder()
+	svc.issueTokens(initial, "client", "http://127.0.0.1:18180/mcp/project", "files.read")
+	var payload struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(initial.Body.Bytes(), &payload); err != nil || payload.RefreshToken == "" {
+		t.Fatalf("initial token response: %s", initial.Body.String())
+	}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {payload.RefreshToken}, "client_id": {"client"}}
+	rotated := httptest.NewRecorder()
+	rotatedReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+	rotatedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(rotated, rotatedReq)
+	if rotated.Code != http.StatusOK {
+		t.Fatalf("rotate refresh token: %d %s", rotated.Code, rotated.Body.String())
+	}
+
+	revoke := httptest.NewRecorder()
+	revokeReq := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader(url.Values{"token": {payload.RefreshToken}}.Encode()))
+	revokeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Revoke(revoke, revokeReq)
+	if revoke.Code != http.StatusOK || revoke.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("revoke: %d %s cache=%q", revoke.Code, revoke.Body.String(), revoke.Header().Get("Cache-Control"))
+	}
+
+	retry := httptest.NewRecorder()
+	retryReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+	retryReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(retry, retryReq)
+	if retry.Code != http.StatusBadRequest || !strings.Contains(retry.Body.String(), `"invalid_grant"`) {
+		t.Fatalf("revoked refresh token should fail immediately: %d %s", retry.Code, retry.Body.String())
+	}
+}
+
+func TestTokenRateLimitUsesClientAndRefreshIdentity(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "http://127.0.0.1:18180", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	formFor := func(clientID string) string {
+		return url.Values{"grant_type": {"unsupported"}, "client_id": {clientID}}.Encode()
+	}
+	for i := 0; i < 60; i++ {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(formFor("client-a")))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		svc.Token(recorder, req)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("unexpected token rate warmup response %d: %d %s", i, recorder.Code, recorder.Body.String())
+		}
+	}
+	blocked := httptest.NewRecorder()
+	blockedReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(formFor("client-a")))
+	blockedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(blocked, blockedReq)
+	if blocked.Code != http.StatusTooManyRequests || blocked.Header().Get("Retry-After") != "300" || blocked.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("token rate limit response: %d %s retry=%q cache=%q", blocked.Code, blocked.Body.String(), blocked.Header().Get("Retry-After"), blocked.Header().Get("Cache-Control"))
+	}
+	otherClient := httptest.NewRecorder()
+	otherRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(formFor("client-b")))
+	otherRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(otherClient, otherRequest)
+	if otherClient.Code != http.StatusBadRequest {
+		t.Fatalf("token limit should not be shared by client identity: %d %s", otherClient.Code, otherClient.Body.String())
 	}
 }
 

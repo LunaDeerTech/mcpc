@@ -53,7 +53,12 @@ export interface Tunnel {
 }
 
 export type AuditCategory =
-  "business" | "handshake" | "discovery" | "notification" | "protocol";
+  | "business"
+  | "handshake"
+  | "discovery"
+  | "notification"
+  | "protocol"
+  | "oauth";
 
 export interface AuditEvent {
   id: string;
@@ -71,6 +76,11 @@ export interface AuditEvent {
   output_bytes: number;
   input_sha256?: string;
   output_sha256?: string;
+  request_id?: string;
+  endpoint?: string;
+  grant_type?: string;
+  client_id_hash?: string;
+  http_status?: number;
 }
 
 export interface AuditPage {

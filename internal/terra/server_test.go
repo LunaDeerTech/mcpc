@@ -431,6 +431,45 @@ func TestChatGPTCORSForOAuthAndMCP(t *testing.T) {
 	}
 }
 
+func TestReadyzVersionAndOAuthAudit(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+		Version:       "test-version",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	ready := httptest.NewRecorder()
+	server.Handler().ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusOK || !strings.Contains(ready.Body.String(), `"version":"test-version"`) {
+		t.Fatalf("readyz should expose runtime version: %d %s", ready.Code, ready.Body.String())
+	}
+
+	token := httptest.NewRecorder()
+	tokenReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader("grant_type=unsupported&client_id=diagnostic-client"))
+	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	server.Handler().ServeHTTP(token, tokenReq)
+	if token.Code != http.StatusBadRequest || token.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("OAuth error response: %d %s cache=%q", token.Code, token.Body.String(), token.Header().Get("Cache-Control"))
+	}
+
+	page, err := server.store.ListAuditEvents(store.AuditQuery{Category: "oauth", Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 {
+		t.Fatalf("expected one OAuth audit event: %#v", page)
+	}
+	event := page.Items[0]
+	if event.Endpoint != "/oauth/token" || event.Method != http.MethodPost || event.GrantType != "unsupported" || event.Code != "unsupported_grant_type" || event.HTTPStatus != http.StatusBadRequest || event.Outcome != "error" || event.RequestID == "" || event.ClientIDHash != store.HashSecret("diagnostic-client") {
+		t.Fatalf("OAuth audit metadata mismatch: %#v", event)
+	}
+}
+
 func TestLunaManagementAPI(t *testing.T) {
 	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
 	server, err := New(Config{

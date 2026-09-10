@@ -27,6 +27,7 @@ const categoryOptions = [
   { value: "discovery", label: "能力发现" },
   { value: "notification", label: "通知" },
   { value: "protocol", label: "其他协议" },
+  { value: "oauth", label: "OAuth" },
 ];
 
 const {
@@ -159,10 +160,14 @@ function projectLabel(event: AuditEvent) {
                 />
               </td>
               <td class="audit-call-cell">
-                <strong class="table-primary">{{ event.method }}</strong>
-                <small v-if="event.tool" class="table-secondary">{{
-                  event.tool
-                }}</small>
+                <strong class="table-primary">{{
+                  event.endpoint || event.method
+                }}</strong>
+                <small
+                  v-if="event.grant_type || event.tool"
+                  class="table-secondary"
+                  >{{ event.grant_type || event.tool }}</small
+                >
               </td>
               <td class="audit-category-cell">
                 <span class="count-chip">{{
@@ -260,9 +265,31 @@ function projectLabel(event: AuditEvent) {
               <dd>{{ projectLabel(selected) }}</dd>
             </div>
             <div>
-              <dt>MCP 方法</dt>
+              <dt>{{ selected.endpoint ? "OAuth 端点" : "MCP 方法" }}</dt>
               <dd>
-                <code>{{ selected.method }}</code>
+                <code>{{ selected.endpoint || selected.method }}</code>
+              </dd>
+            </div>
+            <div v-if="selected.http_status">
+              <dt>HTTP 状态</dt>
+              <dd>{{ selected.http_status }}</dd>
+            </div>
+            <div v-if="selected.grant_type">
+              <dt>Grant type</dt>
+              <dd>
+                <code>{{ selected.grant_type }}</code>
+              </dd>
+            </div>
+            <div v-if="selected.request_id">
+              <dt>请求 ID</dt>
+              <dd>
+                <code>{{ selected.request_id }}</code>
+              </dd>
+            </div>
+            <div v-if="selected.client_id_hash">
+              <dt>客户端摘要</dt>
+              <dd>
+                <code>{{ selected.client_id_hash }}</code>
               </dd>
             </div>
             <div>

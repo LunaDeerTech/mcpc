@@ -140,6 +140,19 @@ CREATE TABLE project_mounts (
 INSERT INTO project_mounts(id, project_id, luna_id, path) VALUES
   ('legacy-runtime', 'legacy-project', 'legacy-luna', '/data/runtime'),
   ('legacy-root', 'legacy-project', 'legacy-luna', '/');
+CREATE TABLE oauth_tokens (
+  token_hash TEXT PRIMARY KEY,
+  token_type TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  refresh_hash TEXT NOT NULL DEFAULT '',
+  refresh_expires_at TEXT NOT NULL DEFAULT '',
+  revoked_at TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO oauth_tokens(token_hash, token_type, client_id, resource, scope, expires_at, refresh_hash, refresh_expires_at)
+VALUES('legacy-access', 'Bearer', 'legacy-client', 'legacy-resource', 'files.read', '2099-01-01T00:00:00Z', 'legacy-refresh', '2099-01-01T00:00:00Z');
 CREATE TABLE audit_events (
   id TEXT PRIMARY KEY,
   created_at TEXT NOT NULL,
@@ -196,6 +209,13 @@ VALUES('legacy-audit', '2026-09-09T00:00:00Z', 'legacy-project', 'legacy-runtime
 	}
 	if auditMigrationCount != 1 {
 		t.Fatalf("expected audit migration marker, got %d", auditMigrationCount)
+	}
+	var refreshGraceUntil string
+	if err := s.DB().QueryRow(`SELECT refresh_grace_until FROM oauth_tokens WHERE token_hash='legacy-access'`).Scan(&refreshGraceUntil); err != nil {
+		t.Fatal(err)
+	}
+	if refreshGraceUntil != "" {
+		t.Fatalf("legacy OAuth token should remain unmodified after migration: %q", refreshGraceUntil)
 	}
 	auditPage, err := s.ListAuditEvents(AuditQuery{Page: 1, PageSize: 10})
 	if err != nil {

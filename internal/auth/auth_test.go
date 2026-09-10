@@ -199,13 +199,14 @@ func TestCIMDClientCallbackAndCodeExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clientID := "https://chatgpt.com/backend-api/cimd-client"
-	redirectURI := "https://chatgpt.com/connector_platform/oauth/callback"
+	clientID := "https://chatgpt.com/oauth/client.json"
+	redirectURI := "https://chatgpt.com/connector_platform_oauth_redirect"
 	svc.cimdFetch = func(_ context.Context, requested string) (cimdFetchResult, error) {
 		return cimdFetchResult{metadata: clientMetadata{
 			ClientID: requested, ClientName: "ChatGPT CIMD",
 			RedirectURIs: []string{redirectURI}, GrantTypes: []string{"authorization_code", "refresh_token"},
-			ResponseTypes: []string{"code"}, TokenEndpointAuthMethod: "none",
+			ResponseTypes: []string{"code"}, TokenEndpointAuthMethod: "private_key_jwt",
+			TokenEndpointAuthMethodsSupported: []string{"none", "private_key_jwt"},
 		}, ttl: time.Minute}, nil
 	}
 	verifier := strings.Repeat("c", 43)
@@ -315,7 +316,7 @@ func TestCIMDFetchValidationAndCache(t *testing.T) {
 	}
 	clientID := "https://cimd.test/client.json"
 	redirectURI := "https://chatgpt.com/connector_platform/oauth/callback"
-	body := `{"client_id":"` + clientID + `","client_name":"CIMD client","redirect_uris":["` + redirectURI + `"],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":"files.read"}`
+	body := `{"client_id":"` + clientID + `","client_name":"CIMD client","redirect_uris":["` + redirectURI + `"],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],"scope":"files.read"}`
 	requests := 0
 	svc.cimdHostValidator = func(context.Context, string) error { return nil }
 	svc.cimdHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -323,7 +324,7 @@ func TestCIMDFetchValidationAndCache(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"max-age=600"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})}
 	first, err := svc.loadCIMD(context.Background(), clientID)
-	if err != nil || first.ClientName != "CIMD client" {
+	if err != nil || first.ClientName != "CIMD client" || first.TokenEndpointAuthMethod != "none" {
 		t.Fatalf("CIMD fetch: %#v %v", first, err)
 	}
 	if _, err := svc.loadCIMD(context.Background(), clientID); err != nil || requests != 1 {

@@ -65,7 +65,7 @@ func (a *Service) loadCIMD(ctx context.Context, clientID string) (clientMetadata
 	if result.metadata.ClientID != clientID {
 		return clientMetadata{}, newOAuthError(http.StatusBadRequest, "invalid_client", "client_metadata_client_id_mismatch", "invalid client metadata")
 	}
-	if err := normalizeClientMetadata(&result.metadata, true); err != nil {
+	if err := normalizeCIMDMetadata(&result.metadata, true); err != nil {
 		return clientMetadata{}, newOAuthError(http.StatusBadRequest, "invalid_client", "client_metadata_invalid", "invalid client metadata")
 	}
 	if result.ttl > 0 {
@@ -185,7 +185,7 @@ func (a *Service) fetchCIMDDocument(parent context.Context, clientID string) (ci
 	if metadata.ClientID != clientID {
 		return cimdFetchResult{}, newOAuthError(http.StatusBadRequest, "invalid_client", "client_metadata_client_id_mismatch", "invalid client metadata")
 	}
-	if err := normalizeClientMetadata(&metadata, true); err != nil {
+	if err := normalizeCIMDMetadata(&metadata, true); err != nil {
 		return cimdFetchResult{}, newOAuthError(http.StatusBadRequest, "invalid_client", "client_metadata_invalid", "invalid client metadata")
 	}
 	return cimdFetchResult{metadata: metadata, ttl: cimdCacheTTL(resp.Header)}, nil

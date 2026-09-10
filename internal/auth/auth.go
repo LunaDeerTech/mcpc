@@ -558,14 +558,15 @@ func (a *Service) AuthorizationServerMetadata(w http.ResponseWriter, r *http.Req
 }
 
 type clientMetadata struct {
-	ClientID                string   `json:"client_id,omitempty"`
-	ClientName              string   `json:"client_name,omitempty"`
-	RedirectURIs            []string `json:"redirect_uris"`
-	GrantTypes              []string `json:"grant_types,omitempty"`
-	ResponseTypes           []string `json:"response_types,omitempty"`
-	Scope                   string   `json:"scope,omitempty"`
-	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
-	ClientIDIssuedAt        int64    `json:"client_id_issued_at,omitempty"`
+	ClientID                          string   `json:"client_id,omitempty"`
+	ClientName                        string   `json:"client_name,omitempty"`
+	RedirectURIs                      []string `json:"redirect_uris"`
+	GrantTypes                        []string `json:"grant_types,omitempty"`
+	ResponseTypes                     []string `json:"response_types,omitempty"`
+	Scope                             string   `json:"scope,omitempty"`
+	TokenEndpointAuthMethod           string   `json:"token_endpoint_auth_method,omitempty"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	ClientIDIssuedAt                  int64    `json:"client_id_issued_at,omitempty"`
 }
 
 func (a *Service) RegisterClient(w http.ResponseWriter, r *http.Request) {
@@ -626,6 +627,14 @@ var (
 )
 
 func normalizeClientMetadata(meta *clientMetadata, requireClientID bool) error {
+	return normalizeClientMetadataWithOptions(meta, requireClientID, false)
+}
+
+func normalizeCIMDMetadata(meta *clientMetadata, requireClientID bool) error {
+	return normalizeClientMetadataWithOptions(meta, requireClientID, true)
+}
+
+func normalizeClientMetadataWithOptions(meta *clientMetadata, requireClientID, allowAuthMethodList bool) error {
 	if requireClientID && strings.TrimSpace(meta.ClientID) == "" {
 		return errors.New("client_id is required")
 	}
@@ -644,8 +653,39 @@ func normalizeClientMetadata(meta *clientMetadata, requireClientID bool) error {
 	if meta.TokenEndpointAuthMethod == "" {
 		meta.TokenEndpointAuthMethod = "none"
 	}
-	if meta.TokenEndpointAuthMethod != "none" {
-		return errors.New("only public clients are supported")
+	if allowAuthMethodList {
+		if len(meta.TokenEndpointAuthMethodsSupported) > 0 {
+			seenMethods := make(map[string]bool, len(meta.TokenEndpointAuthMethodsSupported))
+			supportsNone := false
+			for _, method := range meta.TokenEndpointAuthMethodsSupported {
+				method = strings.TrimSpace(method)
+				if method == "" || seenMethods[method] {
+					return errors.New("client authentication methods are invalid")
+				}
+				seenMethods[method] = true
+				if method == "none" {
+					supportsNone = true
+				}
+			}
+			if !supportsNone {
+				return errors.New("client authentication methods have no supported intersection")
+			}
+			// ChatGPT currently publishes private_key_jwt as its legacy
+			// preference while also publishing "none" in the plural list.
+			// The authorization server advertises only "none", so select the
+			// supported intersection instead of treating the legacy preference
+			// as an unconditional requirement.
+			meta.TokenEndpointAuthMethod = "none"
+		} else if meta.TokenEndpointAuthMethod != "none" {
+			return errors.New("only public clients are supported")
+		}
+	} else {
+		// RFC 7591 registration is deliberately limited to public clients.
+		// The plural CIMD field is not a registration input and must not be
+		// used to override token_endpoint_auth_method here.
+		if len(meta.TokenEndpointAuthMethodsSupported) > 0 || meta.TokenEndpointAuthMethod != "none" {
+			return errors.New("only public clients are supported")
+		}
 	}
 	if len(meta.GrantTypes) == 0 {
 		meta.GrantTypes = append([]string(nil), supportedGrantTypes...)

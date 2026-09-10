@@ -277,6 +277,88 @@ func TestOAuthCSPAllowsOnlyValidatedCallbackOrigin(t *testing.T) {
 	}
 }
 
+func TestChatGPTCORSForOAuthAndMCP(t *testing.T) {
+	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
+	server, err := New(Config{
+		PublicURL:     "https://terra.example",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+		Web:           web,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	project, err := server.store.CreateProject("CORS workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := "https://chatgpt.com"
+
+	metadata := httptest.NewRecorder()
+	metadataReq := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource/mcp/"+project.ID, nil)
+	metadataReq.Header.Set("Origin", origin)
+	server.Handler().ServeHTTP(metadata, metadataReq)
+	if metadata.Code != http.StatusOK {
+		t.Fatalf("metadata: %d %s", metadata.Code, metadata.Body.String())
+	}
+	if got := metadata.Header().Get("Access-Control-Allow-Origin"); got != origin {
+		t.Fatalf("metadata CORS origin: got %q", got)
+	}
+	if !strings.Contains(metadata.Header().Get("Vary"), "Origin") {
+		t.Fatalf("metadata must vary by origin: %q", metadata.Header().Get("Vary"))
+	}
+
+	preflight := httptest.NewRecorder()
+	preflightReq := httptest.NewRequest(http.MethodOptions, "/oauth/register", nil)
+	preflightReq.Header.Set("Origin", origin)
+	preflightReq.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preflightReq.Header.Set("Access-Control-Request-Headers", "content-type")
+	server.Handler().ServeHTTP(preflight, preflightReq)
+	if preflight.Code != http.StatusNoContent {
+		t.Fatalf("OAuth preflight: %d %s", preflight.Code, preflight.Body.String())
+	}
+	if got := preflight.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
+		t.Fatalf("OAuth preflight methods: %q", got)
+	}
+	if got := preflight.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(strings.ToLower(got), "content-type") {
+		t.Fatalf("OAuth preflight headers: %q", got)
+	}
+
+	mcp := httptest.NewRecorder()
+	mcpReq := httptest.NewRequest(http.MethodGet, "/mcp/"+project.ID, nil)
+	mcpReq.Header.Set("Origin", origin)
+	server.Handler().ServeHTTP(mcp, mcpReq)
+	if mcp.Code != http.StatusUnauthorized {
+		t.Fatalf("MCP without token: %d %s", mcp.Code, mcp.Body.String())
+	}
+	if got := mcp.Header().Get("Access-Control-Allow-Origin"); got != origin {
+		t.Fatalf("MCP CORS origin: got %q", got)
+	}
+	if got := mcp.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "WWW-Authenticate") {
+		t.Fatalf("MCP exposed headers: %q", got)
+	}
+
+	invalidToken := httptest.NewRecorder()
+	invalidTokenReq := httptest.NewRequest(http.MethodGet, "/mcp/"+project.ID, nil)
+	invalidTokenReq.Header.Set("Origin", origin)
+	invalidTokenReq.Header.Set("Authorization", "Bearer expired-token")
+	server.Handler().ServeHTTP(invalidToken, invalidTokenReq)
+	challenge := invalidToken.Header().Get("WWW-Authenticate")
+	if invalidToken.Code != http.StatusUnauthorized || !strings.Contains(challenge, `error="invalid_token"`) || !strings.Contains(challenge, `error_description="The access token is invalid or expired"`) {
+		t.Fatalf("invalid token challenge: %d %q", invalidToken.Code, challenge)
+	}
+
+	disallowed := httptest.NewRecorder()
+	disallowedReq := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
+	disallowedReq.Header.Set("Origin", "https://evil.example")
+	server.Handler().ServeHTTP(disallowed, disallowedReq)
+	if disallowed.Code != http.StatusOK || disallowed.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("disallowed origin must not receive CORS access: %d %q", disallowed.Code, disallowed.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
+
 func TestLunaManagementAPI(t *testing.T) {
 	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
 	server, err := New(Config{

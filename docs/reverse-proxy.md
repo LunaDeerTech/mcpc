@@ -9,6 +9,9 @@ The proxy must:
 
 - preserve the `Host` only for ordinary routing; OAuth issuer/audience always
   come from `MCPC_PUBLIC_URL`;
+- forward `OPTIONS` and preserve `Access-Control-*` response headers for the
+  public `/mcp/*`, `/oauth/*`, and `/.well-known/*` endpoints; Terra restricts
+  browser CORS to the official ChatGPT/Codex origins;
 - forward `/mcp/*` request and response bodies without buffering so Streamable
   HTTP can stream;
 - forward `Upgrade`, `Connection`, and WebSocket frames for `/agent/v1/connect` and `/agent/v1/tunnel-stream`;

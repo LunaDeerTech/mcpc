@@ -35,7 +35,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.2.0"
+const defaultVersion = "0.2.1"
 
 type Config struct {
 	ListenAddr       string
@@ -126,6 +126,7 @@ func (s *Server) routes() http.Handler {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(chatGPTCORS)
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -242,6 +243,64 @@ func (s *Server) routes() http.Handler {
 		s.serveFrontend(w, r)
 	})
 	return r
+}
+
+// chatGPTCORS permits the browser-based ChatGPT/Codex connector setup and
+// token refresh flows to read public MCP/OAuth responses. The MCP endpoint is
+// otherwise server-to-server, so do not expose CORS to arbitrary origins.
+func chatGPTCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !corsPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !isChatGPTOrigin(origin) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Add("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Last-Event-ID, Mcp-Protocol-Version, Mcp-Session-Id")
+		w.Header().Set("Access-Control-Expose-Headers", "Last-Event-ID, Mcp-Session-Id, WWW-Authenticate")
+		w.Header().Set("Access-Control-Max-Age", "600")
+
+		if r.Method == http.MethodOptions {
+			requestedMethod := r.Header.Get("Access-Control-Request-Method")
+			if requestedMethod != "" && requestedMethod != http.MethodGet && requestedMethod != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func corsPath(requestPath string) bool {
+	return requestPath == "/oauth/authorize" ||
+		requestPath == "/oauth/register" ||
+		requestPath == "/oauth/token" ||
+		requestPath == "/oauth/revoke" ||
+		strings.HasPrefix(requestPath, "/mcp/") ||
+		strings.HasPrefix(requestPath, "/.well-known/")
+}
+
+func isChatGPTOrigin(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "chatgpt.com" || strings.HasSuffix(host, ".chatgpt.com") || host == "chat.openai.com" || strings.HasSuffix(host, ".chat.openai.com")
 }
 
 func (s *Server) oauthAuthorizePage(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +437,12 @@ func (s *Server) mcpAuth(next http.Handler) http.Handler {
 		claims, err := s.auth.AuthenticateBearer(r, resource, "")
 		if err != nil {
 			metadata := s.cfg.PublicURL + "/.well-known/oauth-protected-resource/mcp/" + url.PathEscape(projectID)
-			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+metadata+`", scope="files.read files.write commands.execute http.fetch tunnels.manage"`)
+			challenge := `Bearer resource_metadata="` + metadata + `"`
+			if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+				challenge += `, error="invalid_token", error_description="The access token is invalid or expired"`
+			}
+			challenge += `, scope="files.read files.write commands.execute http.fetch tunnels.manage"`
+			w.Header().Set("WWW-Authenticate", challenge)
 			auth.JSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token", "error_description": err.Error()})
 			return
 		}

@@ -9,14 +9,14 @@ Model Context Protocol endpoint while Luna keeps the connection outbound.
 Build both binaries:
 
 ```sh
-make build VERSION=0.2.0
+make build VERSION=0.2.1
 ```
 
 To serve local macOS/Linux installer downloads as well, build the four Luna
 artifacts and their checksum manifest:
 
 ```sh
-make build-luna VERSION=0.2.0
+make build-luna VERSION=0.2.1
 ```
 
 Run terra locally:
@@ -37,7 +37,7 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses the fixed published `0.2.0` image and only requires
+The GHCR Compose file uses the fixed published `0.2.1` image and only requires
 `MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
 so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 port `8080` to the container's plain HTTP port 8080 and persists the SQLite
@@ -83,11 +83,11 @@ and write packages.
 Create and push a release tag from a clean checkout:
 
 ```sh
-git tag -a v0.2.0 -m "Release v0.2.0"
+git tag -a v0.2.1 -m "Release v0.2.1"
 git push origin main --follow-tags
 ```
 
-The workflow publishes `ghcr.io/<owner>/<repository>` with `0.2.0`, `0.2`,
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.2.1`, `0.2`,
 and `latest` tags. GitHub may keep a newly published package private until its
 package visibility is changed in the repository's Packages settings. The
 workflow also supports manual dispatch with a version input for retrying a
@@ -104,6 +104,10 @@ release when needed.
 - `/agent/v1/enroll`, `/agent/v1/challenge`, `/agent/v1/connect` — Luna enrollment and reverse channel.
 - `/agent/v1/tunnel-stream` — one-use Luna data channel used by public tunnels.
 - `/tunnel/{secret}/...` — bearer-capability public URL for an active tunnel.
+
+The public OAuth/MCP endpoints allow browser CORS only for `chatgpt.com`,
+`chat.openai.com`, and their HTTPS subdomains so ChatGPT connector setup and
+token refresh can complete in the web client.
 
 ### Public tunnels
 

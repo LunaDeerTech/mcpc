@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -217,6 +218,22 @@ VALUES('legacy-audit', '2026-09-09T00:00:00Z', 'legacy-project', 'legacy-runtime
 	if refreshGraceUntil != "" {
 		t.Fatalf("legacy OAuth token should remain unmodified after migration: %q", refreshGraceUntil)
 	}
+	var replayCount int
+	if err := s.DB().QueryRow(`SELECT refresh_replay_count FROM oauth_tokens WHERE token_hash='legacy-access'`).Scan(&replayCount); err != nil {
+		t.Fatal(err)
+	}
+	if replayCount != 0 {
+		t.Fatalf("legacy OAuth replay count should start at zero: %d", replayCount)
+	}
+	for _, version := range []int{7, 8} {
+		var count int
+		if err := s.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version=?`, version).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("expected migration marker %d, got %d", version, count)
+		}
+	}
 	auditPage, err := s.ListAuditEvents(AuditQuery{Page: 1, PageSize: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +264,7 @@ func TestAuditEventsRetentionAndPagination(t *testing.T) {
 	}
 	if err := s.RecordMCPEvent(AuditRecord{
 		ProjectID: first.ID, Tool: "list_mounts", Method: "tools/call", Category: "business",
-		Outcome: "ok", InputBytes: 15, OutputBytes: 42, InputSHA256: "input-hash", OutputSHA256: "output-hash",
+		Outcome: "ok", InputBytes: 15, OutputBytes: 42, InputSHA256: "input-hash", OutputSHA256: "output-hash", DiagnosticCode: "diagnostic", AuditQueueDelayMS: 7,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +307,7 @@ func TestAuditEventsRetentionAndPagination(t *testing.T) {
 		t.Fatalf("project/category filter mismatch: %#v", filtered)
 	}
 	event := filtered.Items[0]
-	if event.ProjectName != first.Name || event.InputBytes != 15 || event.OutputBytes != 42 || event.InputSHA256 != "input-hash" || event.OutputSHA256 != "output-hash" {
+	if event.ProjectName != first.Name || event.InputBytes != 15 || event.OutputBytes != 42 || event.InputSHA256 != "input-hash" || event.OutputSHA256 != "output-hash" || event.DiagnosticCode != "diagnostic" || event.AuditQueueDelayMS != 7 {
 		t.Fatalf("audit summary fields were not persisted: %#v", event)
 	}
 	if event.DurationMS != 0 {
@@ -327,6 +344,23 @@ func TestAuditEventsRetentionAndPagination(t *testing.T) {
 	}
 	if deletedProject.Total != 2 || deletedProject.Items[0].ProjectName != "已删除项目" {
 		t.Fatalf("deleted project should remain visible in audit history: %#v", deletedProject)
+	}
+}
+
+func TestContextCancellationStopsStoreOperations(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.GetProjectContext(ctx, "missing"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled project query should stop promptly: %v", err)
+	}
+	if err := s.RecordOAuthEventContext(ctx, AuditRecord{Method: "POST", Category: "oauth", Outcome: "ok"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled audit insert should stop promptly: %v", err)
 	}
 }
 

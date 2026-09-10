@@ -75,6 +75,8 @@ describe("AuditPage states", () => {
           duration_ms: 8,
           input_bytes: 12,
           output_bytes: 24,
+          audit_queue_delay_ms: 3,
+          diagnostic_code: "refresh_replay_grace",
         },
       ],
       total: 2,
@@ -99,6 +101,7 @@ describe("AuditPage states", () => {
       page: 2,
     });
     expect(wrapper.text()).toContain("第 2 页 · 共 2 条");
+    expect(wrapper.text()).toContain("refresh_replay_grace");
     const nextAfterUpdate = wrapper
       .findAll("button")
       .find((button) => button.text().includes("下一页"));

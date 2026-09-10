@@ -179,6 +179,9 @@ function projectLabel(event: AuditEvent) {
                 <small v-if="event.code" class="table-secondary">{{
                   event.code
                 }}</small>
+                <small v-if="event.diagnostic_code" class="table-secondary">{{
+                  event.diagnostic_code
+                }}</small>
               </td>
               <td class="time-cell audit-duration-cell">
                 {{ duration(event.duration_ms) }}
@@ -310,8 +313,18 @@ function projectLabel(event: AuditEvent) {
               </dd>
             </div>
             <div>
-              <dt>耗时</dt>
+              <dt>处理耗时</dt>
               <dd>{{ duration(selected.duration_ms) }}</dd>
+            </div>
+            <div v-if="selected.audit_queue_delay_ms !== undefined">
+              <dt>审计排队</dt>
+              <dd>{{ duration(selected.audit_queue_delay_ms) }}</dd>
+            </div>
+            <div v-if="selected.diagnostic_code">
+              <dt>诊断码</dt>
+              <dd>
+                <code>{{ selected.diagnostic_code }}</code>
+              </dd>
             </div>
             <div>
               <dt>挂载 ID</dt>
@@ -351,7 +364,10 @@ function projectLabel(event: AuditEvent) {
               <span v-else class="muted">无输出内容</span>
             </div>
           </section>
-          <p class="modal-note">
+          <p v-if="selected.endpoint" class="modal-note">
+            OAuth 仅保存请求大小和哈希摘要；不会保存令牌、授权码、密码、PKCE verifier 或原始内容。
+          </p>
+          <p v-else class="modal-note">
             审计仅保存输入输出的大小和哈希摘要，不保存原始内容。
           </p>
         </div>

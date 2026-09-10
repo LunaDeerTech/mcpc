@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -199,7 +201,14 @@ func TestCIMDClientCallbackAndCodeExchange(t *testing.T) {
 
 	clientID := "https://chatgpt.com/backend-api/cimd-client"
 	redirectURI := "https://chatgpt.com/connector_platform/oauth/callback"
-	verifier := "cimd-verifier-abcdefghijklmnopqrstuvwxyz"
+	svc.cimdFetch = func(_ context.Context, requested string) (cimdFetchResult, error) {
+		return cimdFetchResult{metadata: clientMetadata{
+			ClientID: requested, ClientName: "ChatGPT CIMD",
+			RedirectURIs: []string{redirectURI}, GrantTypes: []string{"authorization_code", "refresh_token"},
+			ResponseTypes: []string{"code"}, TokenEndpointAuthMethod: "none",
+		}, ttl: time.Minute}, nil
+	}
+	verifier := strings.Repeat("c", 43)
 	sum := sha256.Sum256([]byte(verifier))
 	params := url.Values{
 		"response_type":         {"code"},
@@ -245,6 +254,198 @@ func TestCIMDClientCallbackAndCodeExchange(t *testing.T) {
 	svc.Token(token, tokenRequest)
 	if token.Code != http.StatusOK {
 		t.Fatalf("CIMD code exchange: %d %s", token.Code, token.Body.String())
+	}
+}
+
+func TestOAuthMetadataAndPublicClientRegistration(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "https://mcpc.example.com", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := svc.AuthorizationMetadata()
+	if !containsValue(metadata["response_types_supported"].([]string), "code") || !containsValue(metadata["response_modes_supported"].([]string), "query") || !containsValue(metadata["grant_types_supported"].([]string), "refresh_token") || metadata["revocation_endpoint"] != "https://mcpc.example.com/oauth/revoke" {
+		t.Fatalf("incomplete authorization metadata: %#v", metadata)
+	}
+	protected := svc.ProtectedResourceMetadata("project")
+	if !containsValue(protected["bearer_methods_supported"].([]string), "header") {
+		t.Fatalf("protected resource metadata must declare header bearer auth: %#v", protected)
+	}
+
+	registration := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"client_name":"public client","redirect_uris":["http://localhost:8765/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"scope":"files.read files.write","token_endpoint_auth_method":"none"}`))
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	svc.RegisterClient(registration, request)
+	if registration.Code != http.StatusCreated || registration.Header().Get("Cache-Control") != "no-store" || registration.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("public client registration response: %d %s cache=%q pragma=%q", registration.Code, registration.Body.String(), registration.Header().Get("Cache-Control"), registration.Header().Get("Pragma"))
+	}
+	var response clientMetadata
+	if err := json.Unmarshal(registration.Body.Bytes(), &response); err != nil || response.ClientID == "" || response.ClientIDIssuedAt <= 0 || response.TokenEndpointAuthMethod != "none" || !containsValue(response.GrantTypes, "refresh_token") {
+		t.Fatalf("registration response omitted public metadata: %s", registration.Body.String())
+	}
+
+	invalid := httptest.NewRecorder()
+	invalidRequest := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"redirect_uris":["http://localhost:8765/callback"],"token_endpoint_auth_method":"client_secret_basic"}`))
+	invalidRequest.Header.Set("Content-Type", "application/json")
+	svc.RegisterClient(invalid, invalidRequest)
+	if invalid.Code != http.StatusBadRequest || !strings.Contains(invalid.Body.String(), "invalid_client_metadata") {
+		t.Fatalf("confidential client registration should be rejected: %d %s", invalid.Code, invalid.Body.String())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCIMDFetchValidationAndCache(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "https://mcpc.example.com", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientID := "https://cimd.test/client.json"
+	redirectURI := "https://chatgpt.com/connector_platform/oauth/callback"
+	body := `{"client_id":"` + clientID + `","client_name":"CIMD client","redirect_uris":["` + redirectURI + `"],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":"files.read"}`
+	requests := 0
+	svc.cimdHostValidator = func(context.Context, string) error { return nil }
+	svc.cimdHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"max-age=600"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}
+	first, err := svc.loadCIMD(context.Background(), clientID)
+	if err != nil || first.ClientName != "CIMD client" {
+		t.Fatalf("CIMD fetch: %#v %v", first, err)
+	}
+	if _, err := svc.loadCIMD(context.Background(), clientID); err != nil || requests != 1 {
+		t.Fatalf("CIMD metadata should be cached: requests=%d err=%v", requests, err)
+	}
+
+	badContentID := "https://cimd.test/bad-content.json"
+	svc.cimdHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/plain"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}
+	_, err = svc.loadCIMD(context.Background(), badContentID)
+	var oauthErr *oauthError
+	if !errors.As(err, &oauthErr) || oauthErr.diagnostic != "client_metadata_content_type_invalid" {
+		t.Fatalf("wrong CIMD content type should be diagnosed: %v", err)
+	}
+
+	timeoutID := "https://cimd.test/timeout.json"
+	svc.cimdHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})}
+	_, err = svc.loadCIMD(context.Background(), timeoutID)
+	if !errors.As(err, &oauthErr) || oauthErr.diagnostic != "client_metadata_fetch_timeout" {
+		t.Fatalf("CIMD timeout should be diagnosed: %v", err)
+	}
+
+	redirectID := "https://cimd.test/redirect.json"
+	svc.cimdHTTPClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://other.test/client.json"}}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+		}),
+		CheckRedirect: cimdRedirectPolicy,
+	}
+	_, err = svc.loadCIMD(context.Background(), redirectID)
+	if !errors.As(err, &oauthErr) || oauthErr.diagnostic != "client_metadata_fetch_failed" {
+		t.Fatalf("cross-origin CIMD redirect should fail safely: %v", err)
+	}
+
+	if err := validatePublicHost(context.Background(), "127.0.0.1"); err == nil {
+		t.Fatal("CIMD SSRF validation accepted loopback address")
+	}
+	if err := validatePublicHost(context.Background(), "localhost"); err == nil {
+		t.Fatal("CIMD SSRF validation accepted localhost")
+	}
+	if _, err := parseCIMDURL("http://cimd.test/client.json"); err == nil {
+		t.Fatal("CIMD accepted non-HTTPS client metadata URL")
+	}
+}
+
+func TestOAuthTokenAndRevokeRejectSensitiveQueryParameters(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "http://127.0.0.1:18180", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := httptest.NewRecorder()
+	tokenRequest := httptest.NewRequest(http.MethodPost, "/oauth/token?grant_type=refresh_token", strings.NewReader("refresh_token=ignored"))
+	tokenRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(token, tokenRequest)
+	if token.Code != http.StatusBadRequest || token.Header().Get("Cache-Control") != "no-store" || !strings.Contains(token.Body.String(), `"invalid_request"`) {
+		t.Fatalf("token query parameter should be rejected: %d %s", token.Code, token.Body.String())
+	}
+	clientSecret := httptest.NewRecorder()
+	clientSecretRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader("grant_type=unsupported&client_secret=secret"))
+	clientSecretRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(clientSecret, clientSecretRequest)
+	if clientSecret.Code != http.StatusUnauthorized || clientSecret.Header().Get("WWW-Authenticate") == "" || !strings.Contains(clientSecret.Body.String(), `"invalid_client"`) {
+		t.Fatalf("unsupported client authentication should be rejected: %d %s", clientSecret.Code, clientSecret.Body.String())
+	}
+	revoke := httptest.NewRecorder()
+	revokeRequest := httptest.NewRequest(http.MethodPost, "/oauth/revoke?token=ignored", strings.NewReader("token=body"))
+	revokeRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Revoke(revoke, revokeRequest)
+	if revoke.Code != http.StatusBadRequest || revoke.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("revoke query parameter should be rejected: %d %s", revoke.Code, revoke.Body.String())
+	}
+}
+
+func TestRefreshScopeCanOnlyBeReduced(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "http://127.0.0.1:18180", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := httptest.NewRecorder()
+	svc.issueTokens(initial, "client", "http://127.0.0.1:18180/mcp/project", "files.read files.write")
+	var initialPayload struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(initial.Body.Bytes(), &initialPayload); err != nil || initialPayload.RefreshToken == "" {
+		t.Fatalf("initial token response: %s", initial.Body.String())
+	}
+	narrowForm := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {initialPayload.RefreshToken}, "client_id": {"client"}, "scope": {"files.read"}}
+	narrow := httptest.NewRecorder()
+	narrowRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(narrowForm.Encode()))
+	narrowRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(narrow, narrowRequest)
+	if narrow.Code != http.StatusOK || !strings.Contains(narrow.Body.String(), `"scope":"files.read"`) {
+		t.Fatalf("refresh scope reduction failed: %d %s", narrow.Code, narrow.Body.String())
+	}
+	overbroadForm := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {initialPayload.RefreshToken}, "client_id": {"client"}, "scope": {"commands.execute"}}
+	overbroad := httptest.NewRecorder()
+	overbroadRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(overbroadForm.Encode()))
+	overbroadRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(overbroad, overbroadRequest)
+	if overbroad.Code != http.StatusBadRequest || !strings.Contains(overbroad.Body.String(), `"invalid_scope"`) {
+		t.Fatalf("refresh scope expansion should fail: %d %s", overbroad.Code, overbroad.Body.String())
+	}
+	mismatchedResourceForm := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {initialPayload.RefreshToken}, "client_id": {"client"}, "resource": {"http://127.0.0.1:18180/mcp/other"}}
+	mismatchedResource := httptest.NewRecorder()
+	mismatchedResourceRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(mismatchedResourceForm.Encode()))
+	mismatchedResourceRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.Token(mismatchedResource, mismatchedResourceRequest)
+	if mismatchedResource.Code != http.StatusBadRequest || !strings.Contains(mismatchedResource.Body.String(), `"invalid_grant"`) {
+		t.Fatalf("refresh resource expansion should fail: %d %s", mismatchedResource.Code, mismatchedResource.Body.String())
 	}
 }
 

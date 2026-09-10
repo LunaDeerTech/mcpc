@@ -81,6 +81,8 @@ export interface AuditEvent {
   grant_type?: string;
   client_id_hash?: string;
   http_status?: number;
+  diagnostic_code?: string;
+  audit_queue_delay_ms: number;
 }
 
 export interface AuditPage {

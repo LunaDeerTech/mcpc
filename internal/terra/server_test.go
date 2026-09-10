@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io/fs"
@@ -456,6 +457,9 @@ func TestReadyzVersionAndOAuthAudit(t *testing.T) {
 	if token.Code != http.StatusBadRequest || token.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("OAuth error response: %d %s cache=%q", token.Code, token.Body.String(), token.Header().Get("Cache-Control"))
 	}
+	if err := server.flushOAuthAudit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	page, err := server.store.ListAuditEvents(store.AuditQuery{Category: "oauth", Page: 1, PageSize: 10})
 	if err != nil {
@@ -465,8 +469,58 @@ func TestReadyzVersionAndOAuthAudit(t *testing.T) {
 		t.Fatalf("expected one OAuth audit event: %#v", page)
 	}
 	event := page.Items[0]
-	if event.Endpoint != "/oauth/token" || event.Method != http.MethodPost || event.GrantType != "unsupported" || event.Code != "unsupported_grant_type" || event.HTTPStatus != http.StatusBadRequest || event.Outcome != "error" || event.RequestID == "" || event.ClientIDHash != store.HashSecret("diagnostic-client") {
+	if event.Endpoint != "/oauth/token" || event.Method != http.MethodPost || event.GrantType != "unsupported" || event.Code != "unsupported_grant_type" || event.HTTPStatus != http.StatusBadRequest || event.Outcome != "error" || event.RequestID == "" || event.ClientIDHash != store.HashSecret("diagnostic-client") || event.InputBytes == 0 || event.OutputBytes == 0 || event.DiagnosticCode != "unsupported_grant_type" {
 		t.Fatalf("OAuth audit metadata mismatch: %#v", event)
+	}
+}
+
+func TestOAuthAuditQueueDoesNotDelayResponseOnSQLiteLock(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "mcpc.db")
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      dbPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	project, err := server.store.CreateProject("audit lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	locker, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	lockTx, err := locker.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTx.Exec(`UPDATE projects SET name=name WHERE id=?`, project.ID); err != nil {
+		lockTx.Rollback()
+		t.Fatal(err)
+	}
+
+	started := time.Now()
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader("grant_type=unsupported&client_id=locked-client"))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest || time.Since(started) > 500*time.Millisecond {
+		lockTx.Rollback()
+		t.Fatalf("OAuth response waited for audit SQLite lock: %d %s duration=%s", recorder.Code, recorder.Body.String(), time.Since(started))
+	}
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.flushOAuthAudit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	page, err := server.store.ListAuditEvents(store.AuditQuery{Category: "oauth", Page: 1, PageSize: 10})
+	if err != nil || page.Total != 1 {
+		t.Fatalf("OAuth audit event should persist after lock release: total=%d err=%v", page.Total, err)
 	}
 }
 

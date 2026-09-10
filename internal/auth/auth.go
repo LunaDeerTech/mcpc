@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,6 +29,8 @@ const (
 	CSRFHeader    = "X-CSRF-Token"
 	CSRFForm      = "csrf_token"
 
+	OAuthDatabaseTimeout    = 3 * time.Second
+	oauthBodyLimit          = 64 << 10
 	refreshTokenGracePeriod = 2 * time.Minute
 )
 
@@ -36,12 +40,17 @@ var allowedScopes = map[string]bool{
 	"commands.execute": true, "http.fetch": true, "tunnels.manage": true}
 
 type Service struct {
-	Store       *store.Store
-	PublicURL   string
-	AdminSecret string
-	Issuer      string
-	rateMu      sync.Mutex
-	rate        map[string]rateEntry
+	Store               *store.Store
+	PublicURL           string
+	AdminSecret         string
+	Issuer              string
+	rateMu              sync.Mutex
+	rate                map[string]rateEntry
+	clientMetadataMu    sync.Mutex
+	clientMetadataCache map[string]cimdCacheEntry
+	cimdFetch           func(context.Context, string) (cimdFetchResult, error)
+	cimdHTTPClient      *http.Client
+	cimdHostValidator   func(context.Context, string) error
 }
 
 type rateEntry struct {
@@ -61,6 +70,24 @@ type Claims struct {
 // clients still receive interoperable error codes such as server_error.
 type OAuthDiagnostic struct {
 	Code string
+}
+
+type oauthError struct {
+	status     int
+	code       string
+	diagnostic string
+	message    string
+}
+
+func (e *oauthError) Error() string {
+	if e.message != "" {
+		return e.message
+	}
+	return e.code
+}
+
+func newOAuthError(status int, code, diagnostic, message string) *oauthError {
+	return &oauthError{status: status, code: code, diagnostic: diagnostic, message: message}
 }
 
 type oauthDiagnosticKey struct{}
@@ -85,6 +112,43 @@ func markOAuthDiagnostic(r *http.Request, code string) {
 	}
 }
 
+func markDatabaseDiagnostic(r *http.Request, err error) {
+	if err == nil {
+		return
+	}
+	code := "database_error"
+	if r != nil && isDatabaseTimeout(r.Context(), err) {
+		code = "database_timeout"
+	}
+	markOAuthDiagnostic(r, code)
+}
+
+func isDatabaseTimeout(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "database is locked") || strings.Contains(message, "busy timeout") || strings.Contains(message, "database busy")
+}
+
+func databaseOAuthError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	diagnostic := "database_error"
+	if isDatabaseTimeout(ctx, err) {
+		diagnostic = "database_timeout"
+	}
+	return newOAuthError(http.StatusInternalServerError, "server_error", diagnostic, "database unavailable")
+}
+
+// DatabaseOAuthError maps an internal database failure to the standard OAuth
+// server_error response while retaining a private diagnostic classification
+// for the audit middleware.
+func DatabaseOAuthError(ctx context.Context, err error) error {
+	return databaseOAuthError(ctx, err)
+}
+
 func New(s *store.Store, publicURL, adminSecret string) (*Service, error) {
 	if s == nil {
 		return nil, errors.New("auth store is required")
@@ -103,7 +167,14 @@ func New(s *store.Store, publicURL, adminSecret string) (*Service, error) {
 	if u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" {
 		return nil, errors.New("MCPC_PUBLIC_URL must use HTTPS outside localhost")
 	}
-	service := &Service{Store: s, PublicURL: publicURL, AdminSecret: adminSecret, Issuer: publicURL, rate: make(map[string]rateEntry)}
+	service := &Service{
+		Store:               s,
+		PublicURL:           publicURL,
+		AdminSecret:         adminSecret,
+		Issuer:              publicURL,
+		rate:                make(map[string]rateEntry),
+		clientMetadataCache: make(map[string]cimdCacheEntry),
+	}
 	// A password change followed by a restart must invalidate old browser
 	// sessions immediately, rather than waiting for their normal expiry.
 	if _, err := s.DB().Exec(`DELETE FROM web_sessions WHERE password_fingerprint<>?`, passwordFingerprint(adminSecret)); err != nil {
@@ -139,10 +210,11 @@ func (a *Service) ProjectResource(projectID string) string {
 
 func (a *Service) ProtectedResourceMetadata(projectID string) map[string]any {
 	return map[string]any{
-		"resource":               a.ProjectResource(projectID),
-		"authorization_servers":  []string{a.Issuer},
-		"scopes_supported":       scopeList(),
-		"resource_documentation": a.PublicURL + "/projects/" + projectID,
+		"resource":                 a.ProjectResource(projectID),
+		"authorization_servers":    []string{a.Issuer},
+		"bearer_methods_supported": []string{"header"},
+		"scopes_supported":         scopeList(),
+		"resource_documentation":   a.PublicURL + "/projects/" + projectID,
 	}
 }
 
@@ -156,7 +228,11 @@ func (a *Service) AuthorizationMetadata() map[string]any {
 		"authorization_endpoint":                         a.PublicURL + "/oauth/authorize",
 		"token_endpoint":                                 a.PublicURL + "/oauth/token",
 		"registration_endpoint":                          a.PublicURL + "/oauth/register",
+		"revocation_endpoint":                            a.PublicURL + "/oauth/revoke",
 		"client_id_metadata_document_supported":          true,
+		"response_types_supported":                       []string{"code"},
+		"response_modes_supported":                       []string{"query"},
+		"grant_types_supported":                          []string{"authorization_code", "refresh_token"},
 		"token_endpoint_auth_methods_supported":          []string{"none"},
 		"code_challenge_methods_supported":               []string{"S256"},
 		"scopes_supported":                               scopeList(),
@@ -170,6 +246,12 @@ func JSON(w http.ResponseWriter, status int, value any) {
 }
 
 func noStore(w http.ResponseWriter) {
+	NoStore(w)
+}
+
+// NoStore marks OAuth and session responses as non-cacheable. It is exported
+// for the router middleware so CORS preflight responses use the same policy.
+func NoStore(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 }
@@ -311,39 +393,75 @@ func (a *Service) RequireSession(next http.Handler) http.Handler {
 }
 
 func (a *Service) ValidSession(r *http.Request) bool {
+	return a.ValidSessionContext(context.Background(), r)
+}
+
+func (a *Service) ValidSessionContext(ctx context.Context, r *http.Request) bool {
+	valid, _ := a.sessionState(ctx, r)
+	return valid
+}
+
+func (a *Service) sessionState(ctx context.Context, r *http.Request) (bool, error) {
 	c, err := r.Cookie(SessionCookie)
 	if err != nil || c.Value == "" {
-		return false
+		return false, nil
 	}
 	var expires, fingerprint string
-	err = a.Store.DB().QueryRow(`SELECT expires_at,password_fingerprint FROM web_sessions WHERE token_hash=?`, store.HashSecret(c.Value)).Scan(&expires, &fingerprint)
+	err = a.Store.DB().QueryRowContext(ctx, `SELECT expires_at,password_fingerprint FROM web_sessions WHERE token_hash=?`, store.HashSecret(c.Value)).Scan(&expires, &fingerprint)
 	if err != nil {
-		return false
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
 	}
 	expiresAt, err := time.Parse(time.RFC3339Nano, expires)
 	if err != nil || !expiresAt.After(time.Now().UTC()) || subtle.ConstantTimeCompare([]byte(fingerprint), []byte(passwordFingerprint(a.AdminSecret))) != 1 {
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 func (a *Service) CSRFToken(r *http.Request) string {
-	c, err := r.Cookie(SessionCookie)
-	if err != nil {
-		return ""
-	}
-	var token string
-	_ = a.Store.DB().QueryRow(`SELECT csrf_token FROM web_sessions WHERE token_hash=?`, store.HashSecret(c.Value)).Scan(&token)
+	return a.CSRFTokenContext(context.Background(), r)
+}
+
+func (a *Service) CSRFTokenContext(ctx context.Context, r *http.Request) string {
+	token, _ := a.csrfTokenContext(ctx, r)
 	return token
 }
 
+func (a *Service) csrfTokenContext(ctx context.Context, r *http.Request) (string, error) {
+	c, err := r.Cookie(SessionCookie)
+	if err != nil {
+		return "", nil
+	}
+	var token string
+	err = a.Store.DB().QueryRowContext(ctx, `SELECT csrf_token FROM web_sessions WHERE token_hash=?`, store.HashSecret(c.Value)).Scan(&token)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return token, err
+}
+
 func (a *Service) validCSRF(r *http.Request) bool {
+	return a.validCSRFContext(context.Background(), r)
+}
+
+func (a *Service) validCSRFContext(ctx context.Context, r *http.Request) bool {
+	valid, _ := a.validCSRFContextWithError(ctx, r)
+	return valid
+}
+
+func (a *Service) validCSRFContextWithError(ctx context.Context, r *http.Request) (bool, error) {
 	provided := r.Header.Get(CSRFHeader)
 	if provided == "" {
 		provided = r.FormValue(CSRFForm)
 	}
-	want := a.CSRFToken(r)
-	return provided != "" && want != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(want)) == 1
+	want, err := a.csrfTokenContext(ctx, r)
+	if err != nil {
+		return false, err
+	}
+	return provided != "" && want != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(want)) == 1, nil
 }
 
 func (a *Service) checkPassword(got string) bool {
@@ -369,7 +487,11 @@ func (a *Service) createSession(w http.ResponseWriter) error {
 }
 
 func (a *Service) createSessionWithCSRF(w http.ResponseWriter) (string, error) {
-	raw, csrf, err := a.newSession()
+	return a.createSessionWithCSRFContext(context.Background(), w)
+}
+
+func (a *Service) createSessionWithCSRFContext(ctx context.Context, w http.ResponseWriter) (string, error) {
+	raw, csrf, err := a.newSessionContext(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -378,6 +500,10 @@ func (a *Service) createSessionWithCSRF(w http.ResponseWriter) (string, error) {
 }
 
 func (a *Service) newSession() (string, string, error) {
+	return a.newSessionContext(context.Background())
+}
+
+func (a *Service) newSessionContext(ctx context.Context) (string, string, error) {
 	raw, err := randomToken(32)
 	if err != nil {
 		return "", "", err
@@ -387,7 +513,7 @@ func (a *Service) newSession() (string, string, error) {
 		return "", "", err
 	}
 	now := time.Now().UTC()
-	_, err = a.Store.DB().Exec(`INSERT INTO web_sessions(id,token_hash,csrf_token,password_fingerprint,expires_at,created_at) VALUES(?,?,?,?,?,?)`, uuid.NewString(), store.HashSecret(raw), csrf, passwordFingerprint(a.AdminSecret), now.Add(12*time.Hour).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+	_, err = a.Store.DB().ExecContext(ctx, `INSERT INTO web_sessions(id,token_hash,csrf_token,password_fingerprint,expires_at,created_at) VALUES(?,?,?,?,?,?)`, uuid.NewString(), store.HashSecret(raw), csrf, passwordFingerprint(a.AdminSecret), now.Add(12*time.Hour).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 	if err != nil {
 		return "", "", err
 	}
@@ -422,10 +548,12 @@ func (a *Service) renderLogin(w http.ResponseWriter, status int, message, next s
 }
 
 func (a *Service) ProtectedResource(w http.ResponseWriter, r *http.Request, projectID string) {
+	NoStore(w)
 	JSON(w, http.StatusOK, a.ProtectedResourceMetadata(projectID))
 }
 
 func (a *Service) AuthorizationServerMetadata(w http.ResponseWriter, r *http.Request) {
+	NoStore(w)
 	JSON(w, http.StatusOK, a.AuthorizationMetadata())
 }
 
@@ -433,34 +561,126 @@ type clientMetadata struct {
 	ClientID                string   `json:"client_id,omitempty"`
 	ClientName              string   `json:"client_name,omitempty"`
 	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types,omitempty"`
+	ResponseTypes           []string `json:"response_types,omitempty"`
+	Scope                   string   `json:"scope,omitempty"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+	ClientIDIssuedAt        int64    `json:"client_id_issued_at,omitempty"`
 }
 
 func (a *Service) RegisterClient(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		JSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "invalid_request"})
+		return
+	}
 	if !a.allowRate(remoteKey(r, "register"), 20, time.Hour) {
 		tooManyRequests(w, time.Hour)
 		return
 	}
-	var meta clientMetadata
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&meta); err != nil {
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || contentType != "application/json" {
+		markOAuthDiagnostic(r, "invalid_content_type")
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
 		return
 	}
-	if len(meta.RedirectURIs) == 0 || !validRedirects(meta.RedirectURIs) {
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
+	var meta clientMetadata
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, oauthBodyLimit))
+	if err := decoder.Decode(&meta); err != nil {
+		markOAuthDiagnostic(r, "invalid_client_metadata")
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		markOAuthDiagnostic(r, "invalid_client_metadata")
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
+		return
+	}
+	if meta.ClientID != "" || normalizeClientMetadata(&meta, false) != nil {
+		markOAuthDiagnostic(r, "invalid_client_metadata")
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
 		return
 	}
 	clientID := "mcpc_" + uuid.NewString()
-	metaJSON, _ := json.Marshal(meta)
-	_, err := a.Store.DB().Exec(`INSERT INTO oauth_clients(id,client_id,metadata_json,created_at) VALUES(?,?,?,?)`, uuid.NewString(), clientID, metaJSON, time.Now().UTC().Format(time.RFC3339Nano))
+	meta.ClientID = clientID
+	meta.ClientIDIssuedAt = time.Now().UTC().Unix()
+	metaJSON, err := json.Marshal(meta)
 	if err != nil {
-		markOAuthDiagnostic(r, "database_error")
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "registration_failed"})
+		writeOAuthError(w, r, newOAuthError(http.StatusInternalServerError, "server_error", "client_metadata_encode_failed", "client metadata unavailable"))
 		return
 	}
-	meta.ClientID = clientID
+	_, err = a.Store.DB().ExecContext(r.Context(), `INSERT INTO oauth_clients(id,client_id,metadata_json,created_at) VALUES(?,?,?,?)`, uuid.NewString(), clientID, metaJSON, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
+	}
 	JSON(w, http.StatusCreated, meta)
+}
+
+var (
+	supportedGrantTypes    = []string{"authorization_code", "refresh_token"}
+	supportedResponseTypes = []string{"code"}
+)
+
+func normalizeClientMetadata(meta *clientMetadata, requireClientID bool) error {
+	if requireClientID && strings.TrimSpace(meta.ClientID) == "" {
+		return errors.New("client_id is required")
+	}
+	meta.ClientID = strings.TrimSpace(meta.ClientID)
+	meta.ClientName = strings.TrimSpace(meta.ClientName)
+	if len(meta.RedirectURIs) == 0 || !validRedirects(meta.RedirectURIs) {
+		return errors.New("redirect_uris are invalid")
+	}
+	seenRedirects := make(map[string]bool, len(meta.RedirectURIs))
+	for _, redirect := range meta.RedirectURIs {
+		if seenRedirects[redirect] {
+			return errors.New("redirect_uris contain duplicates")
+		}
+		seenRedirects[redirect] = true
+	}
+	if meta.TokenEndpointAuthMethod == "" {
+		meta.TokenEndpointAuthMethod = "none"
+	}
+	if meta.TokenEndpointAuthMethod != "none" {
+		return errors.New("only public clients are supported")
+	}
+	if len(meta.GrantTypes) == 0 {
+		meta.GrantTypes = append([]string(nil), supportedGrantTypes...)
+	}
+	if !containsAll(supportedGrantTypes, meta.GrantTypes) {
+		return errors.New("unsupported grant type")
+	}
+	if len(meta.ResponseTypes) == 0 {
+		meta.ResponseTypes = append([]string(nil), supportedResponseTypes...)
+	}
+	if !containsAll(supportedResponseTypes, meta.ResponseTypes) {
+		return errors.New("unsupported response type")
+	}
+	if meta.Scope != "" {
+		meta.Scope = normalizeScopes(meta.Scope)
+		if !validScopeString(meta.Scope) {
+			return errors.New("unsupported scope")
+		}
+	}
+	return nil
+}
+
+func containsAll(allowed []string, requested []string) bool {
+	set := make(map[string]bool, len(allowed))
+	for _, value := range allowed {
+		set[value] = true
+	}
+	seen := make(map[string]bool, len(requested))
+	for _, value := range requested {
+		if !set[value] || seen[value] {
+			return false
+		}
+		seen[value] = true
+	}
+	return true
 }
 
 func validRedirects(redirects []string) bool {
@@ -469,16 +689,17 @@ func validRedirects(redirects []string) bool {
 		if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" {
 			return false
 		}
-		if u.Scheme == "http" {
-			if u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" {
+		host := strings.ToLower(u.Hostname())
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			if host != "localhost" && host != "127.0.0.1" && host != "::1" {
 				return false
 			}
-		} else if u.Scheme == "https" {
-			host := strings.ToLower(u.Hostname())
+		case "https":
 			if host != "localhost" && host != "127.0.0.1" && host != "::1" && host != "chatgpt.com" && !strings.HasSuffix(host, ".chatgpt.com") && host != "chat.openai.com" && !strings.HasSuffix(host, ".chat.openai.com") {
 				return false
 			}
-		} else {
+		default:
 			return false
 		}
 	}
@@ -490,7 +711,9 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 	allowed := a.allowRate(remoteKey(r, "authorize"), 30, 5*time.Minute)
 	q := r.URL.Query()
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, oauthBodyLimit)
 		if err := r.ParseForm(); err != nil {
+			markOAuthDiagnostic(r, "invalid_request_body")
 			http.Error(w, "invalid authorization request", http.StatusBadRequest)
 			return
 		}
@@ -502,28 +725,50 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	scope, err := a.ValidateAuthorizationRequest(q)
+	scope, err := a.ValidateAuthorizationRequestContext(r.Context(), q)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeOAuthError(w, r, err)
 		return
 	}
 	if !allowed {
+		markOAuthDiagnostic(r, "rate_limited")
 		w.Header().Set("Retry-After", "300")
 		a.consentError(w, r, q, "rate_limited")
 		return
 	}
-	authenticated := a.ValidSession(r)
+	authenticated, sessionErr := a.sessionState(r.Context(), r)
+	if sessionErr != nil {
+		markDatabaseDiagnostic(r, sessionErr)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), sessionErr))
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
-		a.renderConsent(w, r, q, "", !authenticated, a.CSRFToken(r))
+		csrf, csrfErr := a.csrfTokenContext(r.Context(), r)
+		if csrfErr != nil {
+			markDatabaseDiagnostic(r, csrfErr)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), csrfErr))
+			return
+		}
+		q.Set("scope", scope)
+		a.renderConsent(w, r, q, "", !authenticated, csrf)
 		return
 	case http.MethodPost:
 		if r.FormValue("decision") == "deny" {
 			// Denial creates no credentials and needs no password. For existing
 			// sessions retain the same CSRF protection as the grant path.
-			if authenticated && !a.validCSRF(r) {
-				a.consentError(w, r, q, "csrf_failed")
-				return
+			if authenticated {
+				csrfValid, csrfErr := a.validCSRFContextWithError(r.Context(), r)
+				if csrfErr != nil {
+					markDatabaseDiagnostic(r, csrfErr)
+					writeOAuthError(w, r, databaseOAuthError(r.Context(), csrfErr))
+					return
+				}
+				if !csrfValid {
+					markOAuthDiagnostic(r, "csrf_failed")
+					a.consentError(w, r, q, "csrf_failed")
+					return
+				}
 			}
 			redirect, _ := url.Parse(q.Get("redirect_uri"))
 			params := redirect.Query()
@@ -536,6 +781,7 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if decision := r.FormValue("decision"); decision != "" && decision != "allow" {
+			markOAuthDiagnostic(r, "invalid_decision")
 			http.Error(w, "invalid decision", http.StatusBadRequest)
 			return
 		}
@@ -551,15 +797,22 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 			// The cookie cannot be observed on the request that creates it. A
 			// successful password submission is nevertheless authenticated for
 			// this one authorization transaction.
-			if err := a.createSession(w); err != nil {
-				markOAuthDiagnostic(r, "database_error")
-				a.consentError(w, r, q, "server_error")
+			if _, err := a.createSessionWithCSRFContext(r.Context(), w); err != nil {
+				markDatabaseDiagnostic(r, err)
+				writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
 				return
 			}
 			a.issueAuthorizationCode(w, r, q, scope)
 			return
 		}
-		if !a.validCSRF(r) {
+		csrfValid, csrfErr := a.validCSRFContextWithError(r.Context(), r)
+		if csrfErr != nil {
+			markDatabaseDiagnostic(r, csrfErr)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), csrfErr))
+			return
+		}
+		if !csrfValid {
+			markOAuthDiagnostic(r, "csrf_failed")
 			a.consentError(w, r, q, "csrf_failed")
 			return
 		}
@@ -572,6 +825,7 @@ func (a *Service) Authorization(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Service) consentError(w http.ResponseWriter, r *http.Request, q url.Values, code string) {
+	markOAuthDiagnostic(r, code)
 	clean := url.Values{}
 	for _, key := range []string{"response_type", "client_id", "redirect_uri", "resource", "scope", "code_challenge", "code_challenge_method", "state"} {
 		if value := q.Get(key); value != "" {
@@ -580,6 +834,34 @@ func (a *Service) consentError(w http.ResponseWriter, r *http.Request, q url.Val
 	}
 	clean.Set("error", code)
 	http.Redirect(w, r, "/oauth/authorize?"+clean.Encode(), http.StatusSeeOther)
+}
+
+func writeOAuthError(w http.ResponseWriter, r *http.Request, err error) {
+	if err == nil {
+		return
+	}
+	var oauthErr *oauthError
+	if errors.As(err, &oauthErr) {
+		markOAuthDiagnostic(r, oauthErr.diagnostic)
+		status := oauthErr.status
+		if status == 0 {
+			status = http.StatusBadRequest
+		}
+		code := oauthErr.code
+		if status >= http.StatusInternalServerError {
+			code = "server_error"
+		}
+		JSON(w, status, map[string]string{"error": code})
+		return
+	}
+	markOAuthDiagnostic(r, "invalid_request")
+	JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+}
+
+// WriteOAuthError lets the HTTP router return the same safe OAuth error shape
+// when it performs validation before entering the auth service handler.
+func WriteOAuthError(w http.ResponseWriter, r *http.Request, err error) {
+	writeOAuthError(w, r, err)
 }
 
 type ConsentDisplay struct {
@@ -591,26 +873,26 @@ type ConsentDisplay struct {
 }
 
 func (a *Service) AuthorizationDisplay(q url.Values) (*ConsentDisplay, error) {
-	scope, err := a.ValidateAuthorizationRequest(q)
+	return a.AuthorizationDisplayContext(context.Background(), q)
+}
+
+func (a *Service) AuthorizationDisplayContext(ctx context.Context, q url.Values) (*ConsentDisplay, error) {
+	scope, err := a.ValidateAuthorizationRequestContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	id := strings.TrimPrefix(q.Get("resource"), a.PublicURL+"/mcp/")
-	project, err := a.Store.GetProject(id)
+	project, err := a.Store.GetProjectContext(ctx, id)
+	if err != nil {
+		return nil, databaseOAuthError(ctx, err)
+	}
+	metadata, err := a.loadClientMetadata(ctx, q.Get("client_id"))
 	if err != nil {
 		return nil, err
 	}
-	name := "ChatGPT"
-	var raw string
-	if err := a.Store.DB().QueryRow(`SELECT metadata_json FROM oauth_clients WHERE client_id=?`, q.Get("client_id")).Scan(&raw); err == nil {
-		var metadata clientMetadata
-		if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
-			return nil, err
-		}
-		name = strings.TrimSpace(metadata.ClientName)
-		if name == "" {
-			name = q.Get("client_id")
-		}
+	name := strings.TrimSpace(metadata.ClientName)
+	if name == "" {
+		name = q.Get("client_id")
 	}
 	return &ConsentDisplay{ClientName: name, ProjectName: project.Name, ProjectID: id, Resource: a.ProjectResource(id), Scopes: strings.Fields(scope)}, nil
 }
@@ -620,52 +902,116 @@ func (a *Service) AuthorizationDisplay(q url.Values) (*ConsentDisplay, error) {
 // request to the embedded SPA, while Authorization uses it for the POST that
 // actually issues the code.
 func (a *Service) ValidateAuthorizationRequest(q url.Values) (string, error) {
-	if q.Get("response_type") != "code" || q.Get("client_id") == "" || q.Get("redirect_uri") == "" || q.Get("code_challenge") == "" || q.Get("code_challenge_method") != "S256" {
-		return "", errors.New("invalid authorization request")
+	return a.ValidateAuthorizationRequestContext(context.Background(), q)
+}
+
+func (a *Service) ValidateAuthorizationRequestContext(ctx context.Context, q url.Values) (string, error) {
+	if q.Get("response_type") != "code" || q.Get("client_id") == "" || q.Get("redirect_uri") == "" || q.Get("resource") == "" || !validCodeChallenge(q.Get("code_challenge")) || q.Get("code_challenge_method") != "S256" {
+		return "", newOAuthError(http.StatusBadRequest, "invalid_request", "invalid_authorization_request", "invalid authorization request")
 	}
-	if !a.validClientRedirect(q.Get("client_id"), q.Get("redirect_uri")) || !a.validResource(q.Get("resource")) {
-		return "", errors.New("invalid client or resource")
+	if mode := q.Get("response_mode"); mode != "" && mode != "query" {
+		return "", newOAuthError(http.StatusBadRequest, "unsupported_response_mode", "unsupported_response_mode", "unsupported response mode")
+	}
+	metadata, err := a.validClientRedirectContext(ctx, q.Get("client_id"), q.Get("redirect_uri"))
+	if err != nil {
+		return "", err
+	}
+	if !containsValue(metadata.ResponseTypes, "code") || !containsValue(metadata.GrantTypes, "authorization_code") || metadata.TokenEndpointAuthMethod != "none" {
+		return "", newOAuthError(http.StatusBadRequest, "invalid_client", "client_capability_mismatch", "invalid client")
+	}
+	if err := a.validResourceContext(ctx, q.Get("resource")); err != nil {
+		return "", err
 	}
 	scope := normalizeScopes(q.Get("scope"))
 	if scope == "" {
 		scope = "files.read"
 	}
 	if !validScopeString(scope) {
-		return "", errors.New("invalid scope")
+		return "", newOAuthError(http.StatusBadRequest, "invalid_scope", "invalid_scope", "invalid scope")
+	}
+	if metadata.Scope != "" && !scopeSubset(scope, metadata.Scope) {
+		return "", newOAuthError(http.StatusBadRequest, "invalid_scope", "client_scope_exceeded", "invalid scope")
 	}
 	return scope, nil
 }
 
 func (a *Service) validResource(resource string) bool {
+	return a.validResourceContext(context.Background(), resource) == nil
+}
+
+func (a *Service) validResourceContext(ctx context.Context, resource string) error {
 	prefix := a.PublicURL + "/mcp/"
 	if !strings.HasPrefix(resource, prefix) {
-		return false
+		return newOAuthError(http.StatusBadRequest, "invalid_target", "invalid_resource", "invalid resource")
 	}
 	projectID := strings.TrimPrefix(resource, prefix)
 	if projectID == "" || strings.ContainsAny(projectID, "/?#") {
-		return false
+		return newOAuthError(http.StatusBadRequest, "invalid_target", "invalid_resource", "invalid resource")
 	}
-	_, err := a.Store.GetProject(projectID)
-	return err == nil
+	if _, err := a.Store.GetProjectContext(ctx, projectID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return newOAuthError(http.StatusBadRequest, "invalid_target", "invalid_resource", "invalid resource")
+		}
+		return databaseOAuthError(ctx, err)
+	}
+	return nil
 }
 
 func (a *Service) validClientRedirect(clientID, redirect string) bool {
-	var metadata string
-	err := a.Store.DB().QueryRow(`SELECT metadata_json FROM oauth_clients WHERE client_id=?`, clientID).Scan(&metadata)
-	if err == nil {
-		var meta clientMetadata
-		if json.Unmarshal([]byte(metadata), &meta) == nil {
-			for _, candidate := range meta.RedirectURIs {
-				if candidate == redirect {
-					return true
-				}
-			}
-		}
-		return false
+	_, err := a.validClientRedirectContext(context.Background(), clientID, redirect)
+	return err == nil
+}
+
+func (a *Service) validClientRedirectContext(ctx context.Context, clientID, redirect string) (clientMetadata, error) {
+	metadata, err := a.loadClientMetadata(ctx, clientID)
+	if err != nil {
+		return clientMetadata{}, err
 	}
-	// ChatGPT CIMD clients are stable HTTPS metadata URLs. Only accept the
-	// official callback family; no arbitrary URL fetch is performed.
-	return (strings.HasPrefix(clientID, "https://chatgpt.com/") || strings.HasPrefix(clientID, "https://chat.openai.com/")) && validRedirects([]string{redirect})
+	for _, candidate := range metadata.RedirectURIs {
+		if candidate == redirect {
+			return metadata, nil
+		}
+	}
+	return clientMetadata{}, newOAuthError(http.StatusBadRequest, "invalid_request", "redirect_uri_mismatch", "invalid client or redirect URI")
+}
+
+func (a *Service) loadClientMetadata(ctx context.Context, clientID string) (clientMetadata, error) {
+	var raw string
+	err := a.Store.DB().QueryRowContext(ctx, `SELECT metadata_json FROM oauth_clients WHERE client_id=?`, clientID).Scan(&raw)
+	if err == nil {
+		var metadata clientMetadata
+		if err := json.Unmarshal([]byte(raw), &metadata); err != nil || normalizeClientMetadata(&metadata, false) != nil {
+			return clientMetadata{}, newOAuthError(http.StatusInternalServerError, "server_error", "client_metadata_invalid", "client metadata unavailable")
+		}
+		metadata.ClientID = clientID
+		return metadata, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return clientMetadata{}, databaseOAuthError(ctx, err)
+	}
+	return a.loadCIMD(ctx, clientID)
+}
+
+func containsValue(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func scopeSubset(requested, allowed string) bool {
+	allowedSet := make(map[string]bool)
+	for _, value := range strings.Fields(allowed) {
+		allowedSet[value] = true
+	}
+	for _, value := range strings.Fields(requested) {
+		if !allowedSet[value] {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeScopes(raw string) string {
@@ -693,15 +1039,15 @@ func validScopeString(scope string) bool {
 func (a *Service) issueAuthorizationCode(w http.ResponseWriter, r *http.Request, q url.Values, scope string) {
 	code, err := randomToken(32)
 	if err != nil {
-		a.consentError(w, r, q, "server_error")
+		writeOAuthError(w, r, newOAuthError(http.StatusInternalServerError, "server_error", "code_generation_failed", "authorization unavailable"))
 		return
 	}
 	resource := q.Get("resource")
 	expires := time.Now().UTC().Add(5 * time.Minute)
-	_, err = a.Store.DB().Exec(`INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,resource,scope,code_challenge,expires_at) VALUES(?,?,?,?,?,?,?)`, store.HashSecret(code), q.Get("client_id"), q.Get("redirect_uri"), resource, scope, q.Get("code_challenge"), expires.Format(time.RFC3339Nano))
+	_, err = a.Store.DB().ExecContext(r.Context(), `INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,resource,scope,code_challenge,expires_at) VALUES(?,?,?,?,?,?,?)`, store.HashSecret(code), q.Get("client_id"), q.Get("redirect_uri"), resource, scope, q.Get("code_challenge"), expires.Format(time.RFC3339Nano))
 	if err != nil {
-		markOAuthDiagnostic(r, "database_error")
-		a.consentError(w, r, q, "server_error")
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
 		return
 	}
 	redirect, _ := url.Parse(q.Get("redirect_uri"))
@@ -725,79 +1071,185 @@ func (a *Service) renderConsent(w http.ResponseWriter, r *http.Request, q url.Va
 func (a *Service) Token(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		JSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "invalid_request"})
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+	form, ok := parseOAuthForm(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" || hasUnsupportedClientAuthentication(form) {
+		markOAuthDiagnostic(r, "unsupported_client_authentication")
+		w.Header().Set("WWW-Authenticate", `Basic realm="oauth"`)
+		JSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 		return
 	}
 	if !a.allowRate(tokenRateKey(r), 60, 5*time.Minute) {
+		markOAuthDiagnostic(r, "rate_limited")
 		tooManyRequests(w, 5*time.Minute)
 		return
 	}
-	switch r.FormValue("grant_type") {
+	grantType := form.Get("grant_type")
+	if grantType == "" {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_request", "missing_grant_type")
+		return
+	}
+	switch grantType {
 	case "authorization_code":
-		a.exchangeCode(w, r)
+		a.exchangeCode(w, r, form)
 	case "refresh_token":
-		a.refreshToken(w, r)
+		a.refreshToken(w, r, form)
 	default:
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported_grant_type"})
+		oauthTokenError(w, r, http.StatusBadRequest, "unsupported_grant_type", "unsupported_grant_type")
 	}
 }
 
-func (a *Service) exchangeCode(w http.ResponseWriter, r *http.Request) {
-	raw := r.FormValue("code")
+func parseOAuthForm(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
+	for _, key := range []string{"code", "refresh_token", "client_id", "redirect_uri", "code_verifier", "token", "grant_type", "resource", "scope", "token_type_hint", "client_secret", "client_assertion", "client_assertion_type"} {
+		if _, present := r.URL.Query()[key]; present {
+			markOAuthDiagnostic(r, "sensitive_parameter_in_query")
+			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+			return nil, false
+		}
+	}
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || contentType != "application/x-www-form-urlencoded" {
+		markOAuthDiagnostic(r, "invalid_content_type")
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return nil, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, oauthBodyLimit)
+	if err := r.ParseForm(); err != nil {
+		markOAuthDiagnostic(r, "invalid_request_body")
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return nil, false
+	}
+	if r.PostForm == nil {
+		r.PostForm = make(url.Values)
+	}
+	return r.PostForm, true
+}
+
+func hasUnsupportedClientAuthentication(form url.Values) bool {
+	for _, key := range []string{"client_secret", "client_assertion", "client_assertion_type"} {
+		if _, present := form[key]; present {
+			return true
+		}
+	}
+	return false
+}
+
+func oauthTokenError(w http.ResponseWriter, r *http.Request, status int, code, diagnostic string) {
+	markOAuthDiagnostic(r, diagnostic)
+	JSON(w, status, map[string]string{"error": code})
+}
+
+func (a *Service) exchangeCode(w http.ResponseWriter, r *http.Request, form url.Values) {
+	raw := form.Get("code")
 	if raw == "" {
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "code_missing")
 		return
 	}
+	clientIDRequest := strings.TrimSpace(form.Get("client_id"))
+	if clientIDRequest == "" {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_request", "missing_client_id")
+		return
+	}
+	tx, err := a.Store.DB().BeginTx(r.Context(), nil)
+	if err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
+	}
+	defer tx.Rollback()
 	var clientID, redirectURI, resource, scope, challenge, expires, used string
-	err := a.Store.DB().QueryRow(`SELECT client_id,redirect_uri,resource,scope,code_challenge,expires_at,used_at FROM oauth_codes WHERE code_hash=?`, store.HashSecret(raw)).Scan(&clientID, &redirectURI, &resource, &scope, &challenge, &expires, &used)
+	err = tx.QueryRowContext(r.Context(), `SELECT client_id,redirect_uri,resource,scope,code_challenge,expires_at,used_at FROM oauth_codes WHERE code_hash=?`, store.HashSecret(raw)).Scan(&clientID, &redirectURI, &resource, &scope, &challenge, &expires, &used)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "code_not_found")
 		} else {
-			markOAuthDiagnostic(r, "database_error")
-			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+			markDatabaseDiagnostic(r, err)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
 		}
 		return
 	}
-	if used != "" || !future(expires) || clientID != r.FormValue("client_id") || redirectURI != r.FormValue("redirect_uri") || !verifyPKCE(r.FormValue("code_verifier"), challenge) {
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+	if used != "" {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "code_replayed")
 		return
 	}
-	if resource != r.FormValue("resource") && r.FormValue("resource") != "" {
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+	if !future(expires) {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "code_expired")
 		return
 	}
-	result, updateErr := a.Store.DB().Exec(`UPDATE oauth_codes SET used_at=? WHERE code_hash=? AND used_at=''`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw))
+	if clientID != clientIDRequest || redirectURI != form.Get("redirect_uri") || !verifyPKCE(form.Get("code_verifier"), challenge) {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "code_binding_failed")
+		return
+	}
+	if resource != form.Get("resource") && form.Get("resource") != "" {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "resource_binding_failed")
+		return
+	}
+	result, updateErr := tx.ExecContext(r.Context(), `UPDATE oauth_codes SET used_at=? WHERE code_hash=? AND used_at=''`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw))
 	if updateErr != nil {
-		markOAuthDiagnostic(r, "database_error")
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		markDatabaseDiagnostic(r, updateErr)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), updateErr))
 		return
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		markOAuthDiagnostic(r, "database_error")
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
 		return
 	}
 	if affected != 1 {
-		// A concurrent exchange may have consumed this one-time code between
-		// the validation query and the conditional update.
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "code_replayed")
 		return
 	}
-	a.issueTokens(w, clientID, resource, scope, r)
+	pair, err := newIssuedTokens(clientID, resource, scope)
+	if err != nil {
+		oauthTokenError(w, r, http.StatusInternalServerError, "server_error", "token_generation_failed")
+		return
+	}
+	if err := insertIssuedTokens(r.Context(), tx, pair); err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
+	}
+	writeTokenResponse(w, pair)
 }
 
 func verifyPKCE(verifier, challenge string) bool {
-	if verifier == "" || challenge == "" {
+	if !validCodeVerifier(verifier) || !validCodeChallenge(challenge) {
 		return false
 	}
 	sum := sha256.Sum256([]byte(verifier))
 	return subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(sum[:])), []byte(challenge)) == 1
+}
+
+func validCodeVerifier(verifier string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for _, char := range verifier {
+		if !(char >= 'A' && char <= 'Z') && !(char >= 'a' && char <= 'z') && !(char >= '0' && char <= '9') && !strings.ContainsRune("-._~", char) {
+			return false
+		}
+	}
+	return true
+}
+
+func validCodeChallenge(challenge string) bool {
+	if len(challenge) != 43 {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(challenge)
+	return err == nil && len(decoded) == sha256.Size
 }
 
 func future(raw string) bool {
@@ -805,106 +1257,172 @@ func future(raw string) bool {
 	return err == nil && t.After(time.Now().UTC())
 }
 
-func (a *Service) issueTokens(w http.ResponseWriter, clientID, resource, scope string, requests ...*http.Request) {
-	noStore(w)
+type issuedTokens struct {
+	accessToken  string
+	refreshToken string
+	clientID     string
+	resource     string
+	scope        string
+	expiresAt    time.Time
+	refreshUntil time.Time
+}
+
+func newIssuedTokens(clientID, resource, scope string) (issuedTokens, error) {
 	access, err := randomToken(32)
 	if err != nil {
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
+		return issuedTokens{}, err
 	}
 	refresh, err := randomToken(48)
 	if err != nil {
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
+		return issuedTokens{}, err
 	}
 	now := time.Now().UTC()
-	_, err = a.Store.DB().Exec(`INSERT INTO oauth_tokens(token_hash,token_type,client_id,resource,scope,expires_at,refresh_hash,refresh_expires_at) VALUES(?,?,?,?,?,?,?,?)`, store.HashSecret(access), "Bearer", clientID, resource, scope, now.Add(15*time.Minute).Format(time.RFC3339Nano), store.HashSecret(refresh), now.Add(30*24*time.Hour).Format(time.RFC3339Nano))
+	return issuedTokens{
+		accessToken: access, refreshToken: refresh, clientID: clientID, resource: resource, scope: scope,
+		expiresAt: now.Add(15 * time.Minute), refreshUntil: now.Add(30 * 24 * time.Hour),
+	}, nil
+}
+
+type contextExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertIssuedTokens(ctx context.Context, execer contextExecer, pair issuedTokens) error {
+	_, err := execer.ExecContext(ctx, `INSERT INTO oauth_tokens(token_hash,token_type,client_id,resource,scope,expires_at,refresh_hash,refresh_expires_at) VALUES(?,?,?,?,?,?,?,?)`, store.HashSecret(pair.accessToken), "Bearer", pair.clientID, pair.resource, pair.scope, pair.expiresAt.Format(time.RFC3339Nano), store.HashSecret(pair.refreshToken), pair.refreshUntil.Format(time.RFC3339Nano))
+	return err
+}
+
+func writeTokenResponse(w http.ResponseWriter, pair issuedTokens) {
+	noStore(w)
+	JSON(w, http.StatusOK, map[string]any{"access_token": pair.accessToken, "token_type": "Bearer", "expires_in": 900, "refresh_token": pair.refreshToken, "scope": pair.scope})
+}
+
+func (a *Service) issueTokens(w http.ResponseWriter, clientID, resource, scope string, requests ...*http.Request) {
+	noStore(w)
+	pair, err := newIssuedTokens(clientID, resource, scope)
 	if err != nil {
 		if len(requests) > 0 {
-			markOAuthDiagnostic(requests[0], "database_error")
+			markOAuthDiagnostic(requests[0], "token_generation_failed")
 		}
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
-	JSON(w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": 900, "refresh_token": refresh, "scope": scope})
+	ctx := context.Background()
+	if len(requests) > 0 && requests[0] != nil {
+		ctx = requests[0].Context()
+	}
+	if err := insertIssuedTokens(ctx, a.Store.DB(), pair); err != nil {
+		if len(requests) > 0 {
+			markDatabaseDiagnostic(requests[0], err)
+		}
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	writeTokenResponse(w, pair)
 }
 
-func (a *Service) refreshToken(w http.ResponseWriter, r *http.Request) {
-	raw := r.FormValue("refresh_token")
+func (a *Service) refreshToken(w http.ResponseWriter, r *http.Request, form url.Values) {
+	raw := form.Get("refresh_token")
+	if raw == "" {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_token_missing")
+		return
+	}
 	refreshHash := store.HashSecret(raw)
-	var tokenHash, clientID, resource, scope, expires, refreshExpires, graceUntil, revoked string
-	err := a.Store.DB().QueryRow(`SELECT token_hash,client_id,resource,scope,expires_at,refresh_expires_at,refresh_grace_until,revoked_at FROM oauth_tokens WHERE refresh_hash=?`, refreshHash).Scan(&tokenHash, &clientID, &resource, &scope, &expires, &refreshExpires, &graceUntil, &revoked)
+	tx, err := a.Store.DB().BeginTx(r.Context(), nil)
+	if err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
+	}
+	defer tx.Rollback()
+	var clientID, resource, scope, refreshExpires, graceUntil, revoked string
+	var replayCount int64
+	err = tx.QueryRowContext(r.Context(), `SELECT client_id,resource,scope,refresh_expires_at,refresh_grace_until,revoked_at,refresh_replay_count FROM oauth_tokens WHERE refresh_hash=?`, refreshHash).Scan(&clientID, &resource, &scope, &refreshExpires, &graceUntil, &revoked, &replayCount)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_token_not_found")
 		} else {
-			markOAuthDiagnostic(r, "database_error")
-			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+			markDatabaseDiagnostic(r, err)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
 		}
 		return
 	}
-	if !future(refreshExpires) || (r.FormValue("client_id") != "" && r.FormValue("client_id") != clientID) {
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+	if !future(refreshExpires) {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_token_expired")
 		return
 	}
+	if form.Get("client_id") != "" && form.Get("client_id") != clientID {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_client_binding_failed")
+		return
+	}
+	if form.Get("resource") != "" && form.Get("resource") != resource {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_resource_binding_failed")
+		return
+	}
+	requestedScope := scope
+	if _, provided := form["scope"]; provided {
+		requestedScope = normalizeScopes(form.Get("scope"))
+		if requestedScope == "" || !validScopeString(requestedScope) || !scopeSubset(requestedScope, scope) {
+			oauthTokenError(w, r, http.StatusBadRequest, "invalid_scope", "refresh_scope_exceeded")
+			return
+		}
+	}
+
 	if revoked != "" {
 		if !future(graceUntil) {
-			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_grace_expired")
 			return
 		}
 		// A retry of the just-rotated token is safe for a short window. This
 		// covers concurrent refreshes and a lost response without making the
-		// refresh token permanently reusable.
-		a.issueTokens(w, clientID, resource, scope, r)
-		return
-	}
-	now := time.Now().UTC()
-	result, updateErr := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=?,refresh_grace_until=? WHERE token_hash=? AND revoked_at=''`, now.Format(time.RFC3339Nano), now.Add(refreshTokenGracePeriod).Format(time.RFC3339Nano), tokenHash)
-	if updateErr != nil {
-		markOAuthDiagnostic(r, "database_error")
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		markOAuthDiagnostic(r, "database_error")
-		JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-	if affected != 1 {
-		// Another request may have won the conditional rotation race. Re-read
-		// the row and honor the same short retry grace if it did.
-		active, graceErr := a.refreshGraceActive(refreshHash, clientID)
-		if graceErr != nil {
-			markOAuthDiagnostic(r, "database_error")
-			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		// refresh token permanently reusable. Keep a counter so repeated
+		// retries can be investigated as possible replay.
+		if _, err := tx.ExecContext(r.Context(), `UPDATE oauth_tokens SET refresh_replay_count=refresh_replay_count+1 WHERE refresh_hash=?`, refreshHash); err != nil {
+			markDatabaseDiagnostic(r, err)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
 			return
 		}
-		if active {
-			a.issueTokens(w, clientID, resource, scope, r)
+		markOAuthDiagnostic(r, "refresh_replay_grace")
+	} else {
+		now := time.Now().UTC()
+		result, updateErr := tx.ExecContext(r.Context(), `UPDATE oauth_tokens SET revoked_at=?,refresh_grace_until=? WHERE refresh_hash=? AND revoked_at=''`, now.Format(time.RFC3339Nano), now.Add(refreshTokenGracePeriod).Format(time.RFC3339Nano), refreshHash)
+		if updateErr != nil {
+			markDatabaseDiagnostic(r, updateErr)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), updateErr))
 			return
 		}
-		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		affected, rowsErr := result.RowsAffected()
+		if rowsErr != nil {
+			markDatabaseDiagnostic(r, rowsErr)
+			writeOAuthError(w, r, databaseOAuthError(r.Context(), rowsErr))
+			return
+		}
+		if affected != 1 {
+			oauthTokenError(w, r, http.StatusBadRequest, "invalid_grant", "refresh_replay_race")
+			return
+		}
+	}
+	pair, err := newIssuedTokens(clientID, resource, requestedScope)
+	if err != nil {
+		oauthTokenError(w, r, http.StatusInternalServerError, "server_error", "token_generation_failed")
 		return
 	}
-	a.issueTokens(w, clientID, resource, scope, r)
-}
-
-func (a *Service) refreshGraceActive(refreshHash, expectedClientID string) (bool, error) {
-	var clientID, refreshExpires, graceUntil, revoked string
-	err := a.Store.DB().QueryRow(`SELECT client_id,refresh_expires_at,refresh_grace_until,revoked_at FROM oauth_tokens WHERE refresh_hash=?`, refreshHash).Scan(&clientID, &refreshExpires, &graceUntil, &revoked)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
+	if err := insertIssuedTokens(r.Context(), tx, pair); err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
 	}
-	return clientID == expectedClientID && revoked != "" && future(refreshExpires) && future(graceUntil), nil
+	if err := tx.Commit(); err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
+	}
+	writeTokenResponse(w, pair)
 }
 
 func tokenRateKey(r *http.Request) string {
-	clientID := strings.TrimSpace(r.FormValue("client_id"))
-	refresh := strings.TrimSpace(r.FormValue("refresh_token"))
+	clientID := strings.TrimSpace(r.PostForm.Get("client_id"))
+	refresh := strings.TrimSpace(r.PostForm.Get("refresh_token"))
 	if clientID == "" && refresh == "" {
 		return remoteKey(r, "token")
 	}
@@ -920,17 +1438,35 @@ func tokenRateKey(r *http.Request) string {
 
 func (a *Service) Revoke(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		JSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "invalid_request"})
+		return
+	}
+	form, ok := parseOAuthForm(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" || hasUnsupportedClientAuthentication(form) {
+		markOAuthDiagnostic(r, "unsupported_client_authentication")
+		w.Header().Set("WWW-Authenticate", `Basic realm="oauth"`)
+		JSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
 	if !a.allowRate(remoteKey(r, "revoke"), 60, 5*time.Minute) {
+		markOAuthDiagnostic(r, "rate_limited")
 		tooManyRequests(w, 5*time.Minute)
 		return
 	}
-	raw := r.FormValue("token")
-	if raw != "" {
-		if _, err := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=?,refresh_grace_until='' WHERE token_hash=? OR refresh_hash=?`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw), store.HashSecret(raw)); err != nil {
-			markOAuthDiagnostic(r, "database_error")
-			JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-			return
-		}
+	raw := form.Get("token")
+	if raw == "" {
+		oauthTokenError(w, r, http.StatusBadRequest, "invalid_request", "token_missing")
+		return
+	}
+	if _, err := a.Store.DB().ExecContext(r.Context(), `UPDATE oauth_tokens SET revoked_at=CASE WHEN revoked_at='' THEN ? ELSE revoked_at END,refresh_grace_until='' WHERE token_hash=? OR refresh_hash=?`, time.Now().UTC().Format(time.RFC3339Nano), store.HashSecret(raw), store.HashSecret(raw)); err != nil {
+		markDatabaseDiagnostic(r, err)
+		writeOAuthError(w, r, databaseOAuthError(r.Context(), err))
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -938,15 +1474,30 @@ func (a *Service) Revoke(w http.ResponseWriter, r *http.Request) {
 // RevokeResourceTokens immediately invalidates every access/refresh token and
 // authorization code issued for a project resource.
 func (a *Service) RevokeResourceTokens(resource string) error {
+	return a.RevokeResourceTokensContext(context.Background(), resource)
+}
+
+func (a *Service) RevokeResourceTokensContext(ctx context.Context, resource string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := a.Store.DB().Exec(`UPDATE oauth_tokens SET revoked_at=CASE WHEN revoked_at='' THEN ? ELSE revoked_at END,refresh_grace_until='' WHERE resource=?`, now, resource); err != nil {
+	tx, err := a.Store.DB().BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := a.Store.DB().Exec(`UPDATE oauth_codes SET used_at=? WHERE resource=? AND used_at=''`, now, resource)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE oauth_tokens SET revoked_at=CASE WHEN revoked_at='' THEN ? ELSE revoked_at END,refresh_grace_until='' WHERE resource=?`, now, resource); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE oauth_codes SET used_at=? WHERE resource=? AND used_at=''`, now, resource); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (a *Service) AuthenticateBearer(r *http.Request, resource string, required string) (*Claims, error) {
+	return a.AuthenticateBearerContext(r.Context(), r, resource, required)
+}
+
+func (a *Service) AuthenticateBearerContext(ctx context.Context, r *http.Request, resource string, required string) (*Claims, error) {
 	header := r.Header.Get("Authorization")
 	parts := strings.Fields(header)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
@@ -957,7 +1508,7 @@ func (a *Service) AuthenticateBearer(r *http.Request, resource string, required 
 		return nil, errors.New("missing bearer token")
 	}
 	var clientID, storedResource, scope, expires, revoked string
-	err := a.Store.DB().QueryRow(`SELECT client_id,resource,scope,expires_at,revoked_at FROM oauth_tokens WHERE token_hash=?`, store.HashSecret(raw)).Scan(&clientID, &storedResource, &scope, &expires, &revoked)
+	err := a.Store.DB().QueryRowContext(ctx, `SELECT client_id,resource,scope,expires_at,revoked_at FROM oauth_tokens WHERE token_hash=?`, store.HashSecret(raw)).Scan(&clientID, &storedResource, &scope, &expires, &revoked)
 	if err != nil || revoked != "" || !future(expires) || storedResource != resource {
 		return nil, errors.New("invalid bearer token")
 	}

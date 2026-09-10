@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
@@ -11,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -20,16 +20,14 @@ import (
 )
 
 type Store struct {
-	db             *sql.DB
-	auditPruneMu   sync.Mutex
-	lastAuditPrune time.Time
+	db *sql.DB
 }
 
 var ErrLunaHasMounts = errors.New("luna has project mounts")
 
 const (
-	auditRetention     = 30 * 24 * time.Hour
-	auditPruneInterval = time.Minute
+	AuditRetention     = 30 * 24 * time.Hour
+	AuditPruneInterval = time.Minute
 )
 
 type Luna struct {
@@ -99,7 +97,7 @@ func Open(path string) (*Store, error) {
 	for _, pragma := range []string{
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=5000",
+		"PRAGMA busy_timeout=2000",
 		"PRAGMA synchronous=NORMAL",
 	} {
 		if _, err := db.Exec(pragma); err != nil {
@@ -116,9 +114,6 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	// Retention cleanup is best-effort. An old audit row must never prevent
-	// Terra from starting, especially when the database is otherwise healthy.
-	_ = s.PruneAuditEvents(time.Now().UTC().Add(-auditRetention))
 	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
 		// The database and SQLite WAL/SHM sidecars contain session and OAuth
 		// token hashes. Keep all of them private when the host's umask is more
@@ -212,10 +207,11 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   resource TEXT NOT NULL,
   scope TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  refresh_hash TEXT NOT NULL DEFAULT '',
-  refresh_expires_at TEXT NOT NULL DEFAULT '',
-  refresh_grace_until TEXT NOT NULL DEFAULT '',
-  revoked_at TEXT NOT NULL DEFAULT ''
+	refresh_hash TEXT NOT NULL DEFAULT '',
+	refresh_expires_at TEXT NOT NULL DEFAULT '',
+	refresh_grace_until TEXT NOT NULL DEFAULT '',
+	refresh_replay_count INTEGER NOT NULL DEFAULT 0,
+	revoked_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS oauth_refresh_idx ON oauth_tokens(refresh_hash);
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -230,9 +226,11 @@ CREATE TABLE IF NOT EXISTS audit_events (
   bytes INTEGER NOT NULL DEFAULT 0,
   request_id TEXT NOT NULL DEFAULT '',
   endpoint TEXT NOT NULL DEFAULT '',
-  grant_type TEXT NOT NULL DEFAULT '',
-  client_id_hash TEXT NOT NULL DEFAULT '',
-  http_status INTEGER NOT NULL DEFAULT 0
+	grant_type TEXT NOT NULL DEFAULT '',
+	client_id_hash TEXT NOT NULL DEFAULT '',
+	http_status INTEGER NOT NULL DEFAULT 0,
+	diagnostic_code TEXT NOT NULL DEFAULT '',
+	audit_queue_delay_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS audit_events_created_idx ON audit_events(created_at);
 CREATE TABLE IF NOT EXISTS tunnels (
@@ -295,16 +293,18 @@ func (s *Store) migrateAuditEvents() error {
 		return err
 	}
 	for name, definition := range map[string]string{
-		"method":         `TEXT NOT NULL DEFAULT 'tools/call'`,
-		"category":       `TEXT NOT NULL DEFAULT 'business'`,
-		"input_bytes":    `INTEGER NOT NULL DEFAULT 0`,
-		"input_sha256":   `TEXT NOT NULL DEFAULT ''`,
-		"output_sha256":  `TEXT NOT NULL DEFAULT ''`,
-		"request_id":     `TEXT NOT NULL DEFAULT ''`,
-		"endpoint":       `TEXT NOT NULL DEFAULT ''`,
-		"grant_type":     `TEXT NOT NULL DEFAULT ''`,
-		"client_id_hash": `TEXT NOT NULL DEFAULT ''`,
-		"http_status":    `INTEGER NOT NULL DEFAULT 0`,
+		"method":               `TEXT NOT NULL DEFAULT 'tools/call'`,
+		"category":             `TEXT NOT NULL DEFAULT 'business'`,
+		"input_bytes":          `INTEGER NOT NULL DEFAULT 0`,
+		"input_sha256":         `TEXT NOT NULL DEFAULT ''`,
+		"output_sha256":        `TEXT NOT NULL DEFAULT ''`,
+		"request_id":           `TEXT NOT NULL DEFAULT ''`,
+		"endpoint":             `TEXT NOT NULL DEFAULT ''`,
+		"grant_type":           `TEXT NOT NULL DEFAULT ''`,
+		"client_id_hash":       `TEXT NOT NULL DEFAULT ''`,
+		"http_status":          `INTEGER NOT NULL DEFAULT 0`,
+		"diagnostic_code":      `TEXT NOT NULL DEFAULT ''`,
+		"audit_queue_delay_ms": `INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if columns[name] {
 			continue
@@ -326,6 +326,10 @@ func (s *Store) migrateAuditEvents() error {
 		return err
 	}
 	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(5,?)`, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(7,?)`, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -358,7 +362,15 @@ func (s *Store) migrateOAuthTokens() error {
 			return err
 		}
 	}
-	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(6,?)`, time.Now().UTC().Format(time.RFC3339Nano))
+	if !columns["refresh_replay_count"] {
+		if _, err := s.db.Exec(`ALTER TABLE oauth_tokens ADD COLUMN refresh_replay_count INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(6,?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(8,?)`, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -666,9 +678,13 @@ func (s *Store) CreateProject(name string) (*Project, error) {
 }
 
 func (s *Store) GetProject(id string) (*Project, error) {
+	return s.GetProjectContext(context.Background(), id)
+}
+
+func (s *Store) GetProjectContext(ctx context.Context, id string) (*Project, error) {
 	var p Project
 	var created string
-	err := s.db.QueryRow(`SELECT id,name,created_at FROM projects WHERE id=?`, id).Scan(&p.ID, &p.Name, &created)
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,created_at FROM projects WHERE id=?`, id).Scan(&p.ID, &p.Name, &created)
 	if err != nil {
 		return nil, err
 	}
@@ -842,46 +858,50 @@ func (s *Store) DeleteMount(id string) error {
 }
 
 type AuditEvent struct {
-	ID           string    `json:"id"`
-	CreatedAt    time.Time `json:"created_at"`
-	ProjectID    string    `json:"project_id"`
-	ProjectName  string    `json:"project_name"`
-	MountID      string    `json:"mount_id,omitempty"`
-	Tool         string    `json:"tool,omitempty"`
-	Method       string    `json:"method"`
-	Category     string    `json:"category"`
-	Outcome      string    `json:"outcome"`
-	Code         string    `json:"code,omitempty"`
-	DurationMS   int64     `json:"duration_ms"`
-	InputBytes   int64     `json:"input_bytes"`
-	OutputBytes  int64     `json:"output_bytes"`
-	InputSHA256  string    `json:"input_sha256,omitempty"`
-	OutputSHA256 string    `json:"output_sha256,omitempty"`
-	RequestID    string    `json:"request_id,omitempty"`
-	Endpoint     string    `json:"endpoint,omitempty"`
-	GrantType    string    `json:"grant_type,omitempty"`
-	ClientIDHash string    `json:"client_id_hash,omitempty"`
-	HTTPStatus   int       `json:"http_status,omitempty"`
+	ID                string    `json:"id"`
+	CreatedAt         time.Time `json:"created_at"`
+	ProjectID         string    `json:"project_id"`
+	ProjectName       string    `json:"project_name"`
+	MountID           string    `json:"mount_id,omitempty"`
+	Tool              string    `json:"tool,omitempty"`
+	Method            string    `json:"method"`
+	Category          string    `json:"category"`
+	Outcome           string    `json:"outcome"`
+	Code              string    `json:"code,omitempty"`
+	DurationMS        int64     `json:"duration_ms"`
+	InputBytes        int64     `json:"input_bytes"`
+	OutputBytes       int64     `json:"output_bytes"`
+	InputSHA256       string    `json:"input_sha256,omitempty"`
+	OutputSHA256      string    `json:"output_sha256,omitempty"`
+	RequestID         string    `json:"request_id,omitempty"`
+	Endpoint          string    `json:"endpoint,omitempty"`
+	GrantType         string    `json:"grant_type,omitempty"`
+	ClientIDHash      string    `json:"client_id_hash,omitempty"`
+	HTTPStatus        int       `json:"http_status,omitempty"`
+	DiagnosticCode    string    `json:"diagnostic_code,omitempty"`
+	AuditQueueDelayMS int64     `json:"audit_queue_delay_ms"`
 }
 
 type AuditRecord struct {
-	ProjectID    string
-	MountID      string
-	Tool         string
-	Method       string
-	Category     string
-	Outcome      string
-	Code         string
-	Duration     time.Duration
-	InputBytes   int64
-	OutputBytes  int64
-	InputSHA256  string
-	OutputSHA256 string
-	RequestID    string
-	Endpoint     string
-	GrantType    string
-	ClientIDHash string
-	HTTPStatus   int
+	ProjectID         string
+	MountID           string
+	Tool              string
+	Method            string
+	Category          string
+	Outcome           string
+	Code              string
+	Duration          time.Duration
+	InputBytes        int64
+	OutputBytes       int64
+	InputSHA256       string
+	OutputSHA256      string
+	RequestID         string
+	Endpoint          string
+	GrantType         string
+	ClientIDHash      string
+	HTTPStatus        int
+	DiagnosticCode    string
+	AuditQueueDelayMS int64
 }
 
 type AuditQuery struct {
@@ -900,47 +920,46 @@ type AuditPage struct {
 }
 
 func (s *Store) RecordMCPEvent(record AuditRecord) error {
-	return s.recordAuditEvent(record)
+	return s.RecordMCPEventContext(context.Background(), record)
 }
 
 func (s *Store) RecordOAuthEvent(record AuditRecord) error {
-	return s.recordAuditEvent(record)
+	return s.RecordOAuthEventContext(context.Background(), record)
 }
 
-func (s *Store) recordAuditEvent(record AuditRecord) error {
+func (s *Store) RecordMCPEventContext(ctx context.Context, record AuditRecord) error {
+	return s.recordAuditEventContext(ctx, record)
+}
+
+func (s *Store) RecordOAuthEventContext(ctx context.Context, record AuditRecord) error {
+	return s.recordAuditEventContext(ctx, record)
+}
+
+func (s *Store) recordAuditEventContext(ctx context.Context, record AuditRecord) error {
 	now := time.Now().UTC()
-	_, err := s.db.Exec(`
+	_, err := s.db.ExecContext(ctx, `
 INSERT INTO audit_events(
   id,created_at,project_id,mount_id,tool,method,category,outcome,code,
   duration_ms,bytes,input_bytes,input_sha256,output_sha256,
-  request_id,endpoint,grant_type,client_id_hash,http_status
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  request_id,endpoint,grant_type,client_id_hash,http_status,
+  diagnostic_code,audit_queue_delay_ms
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		uuid.NewString(), now.Format(time.RFC3339Nano), record.ProjectID, record.MountID,
 		record.Tool, record.Method, record.Category, record.Outcome, record.Code,
 		record.Duration.Milliseconds(), record.OutputBytes, record.InputBytes,
 		record.InputSHA256, record.OutputSHA256, record.RequestID, record.Endpoint,
-		record.GrantType, record.ClientIDHash, record.HTTPStatus,
+		record.GrantType, record.ClientIDHash, record.HTTPStatus, record.DiagnosticCode,
+		record.AuditQueueDelayMS,
 	)
-	if err != nil {
-		return err
-	}
-	s.pruneAuditIfDue(now)
-	return nil
-}
-
-func (s *Store) pruneAuditIfDue(now time.Time) {
-	s.auditPruneMu.Lock()
-	if !s.lastAuditPrune.IsZero() && now.Sub(s.lastAuditPrune) < auditPruneInterval {
-		s.auditPruneMu.Unlock()
-		return
-	}
-	s.lastAuditPrune = now
-	s.auditPruneMu.Unlock()
-	_ = s.PruneAuditEvents(now.Add(-auditRetention))
+	return err
 }
 
 func (s *Store) PruneAuditEvents(before time.Time) error {
-	_, err := s.db.Exec(`DELETE FROM audit_events WHERE created_at < ?`, before.UTC().Format(time.RFC3339Nano))
+	return s.PruneAuditEventsContext(context.Background(), before)
+}
+
+func (s *Store) PruneAuditEventsContext(ctx context.Context, before time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM audit_events WHERE created_at < ?`, before.UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -976,9 +995,10 @@ func (s *Store) ListAuditEvents(query AuditQuery) (AuditPage, error) {
 	rows, err := s.db.Query(`
 SELECT e.id,e.created_at,e.project_id,
        CASE WHEN e.project_id='' THEN '' WHEN p.id IS NULL THEN '已删除项目' ELSE p.name END,
-       e.mount_id,e.tool,e.method,e.category,e.outcome,e.code,e.duration_ms,
-       e.input_bytes,e.bytes,e.input_sha256,e.output_sha256,
-       e.request_id,e.endpoint,e.grant_type,e.client_id_hash,e.http_status
+	       e.mount_id,e.tool,e.method,e.category,e.outcome,e.code,e.duration_ms,
+	       e.input_bytes,e.bytes,e.input_sha256,e.output_sha256,
+	       e.request_id,e.endpoint,e.grant_type,e.client_id_hash,e.http_status,
+       e.diagnostic_code,e.audit_queue_delay_ms
 FROM audit_events e
 LEFT JOIN projects p ON p.id=e.project_id
 WHERE `+whereSQL+`
@@ -999,7 +1019,8 @@ LIMIT ? OFFSET ?`, append(args, query.PageSize, offset)...)
 			&event.Outcome, &event.Code, &event.DurationMS, &event.InputBytes,
 			&event.OutputBytes, &event.InputSHA256, &event.OutputSHA256,
 			&event.RequestID, &event.Endpoint, &event.GrantType,
-			&event.ClientIDHash, &event.HTTPStatus,
+			&event.ClientIDHash, &event.HTTPStatus, &event.DiagnosticCode,
+			&event.AuditQueueDelayMS,
 		); err != nil {
 			return AuditPage{}, err
 		}

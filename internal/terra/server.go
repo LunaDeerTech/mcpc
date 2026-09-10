@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LunaDeerTech/mcpc/internal/agent"
@@ -39,7 +41,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.2.3"
+const defaultVersion = "0.2.4"
 
 type Config struct {
 	ListenAddr       string
@@ -52,15 +54,20 @@ type Config struct {
 }
 
 type Server struct {
-	cfg         Config
-	store       *store.Store
-	auth        *auth.Service
-	broker      *agent.Broker
-	router      http.Handler
-	mcp         *mcp.StreamableHTTPHandler
-	close       sync.Once
-	agentRateMu sync.Mutex
-	agentRate   map[string]agentRateEntry
+	cfg               Config
+	store             *store.Store
+	auth              *auth.Service
+	broker            *agent.Broker
+	router            http.Handler
+	mcp               *mcp.StreamableHTTPHandler
+	close             sync.Once
+	agentRateMu       sync.Mutex
+	agentRate         map[string]agentRateEntry
+	oauthAuditQueue   chan oauthAuditEnvelope
+	oauthAuditCancel  context.CancelFunc
+	oauthAuditDone    chan struct{}
+	oauthAuditPending atomic.Int64
+	oauthAuditDropped atomic.Uint64
 }
 
 type agentRateEntry struct {
@@ -100,6 +107,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	t := &Server{cfg: cfg, store: s, auth: a, broker: agent.NewBroker(s), agentRate: make(map[string]agentRateEntry)}
+	t.startOAuthAuditWorkers()
 	t.mcp = mcp.NewStreamableHTTPHandler(t.newMCPServer, &mcp.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -112,6 +120,19 @@ func (s *Server) Close() error {
 	var err error
 	s.close.Do(func() {
 		s.broker.Close()
+		if s.oauthAuditQueue != nil {
+			close(s.oauthAuditQueue)
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-s.oauthAuditDone:
+				timer.Stop()
+			case <-timer.C:
+				s.oauthAuditCancel()
+				if s.oauthAuditPending.Load() > 0 {
+					log.Printf("oauth audit worker did not drain within 2s pending=%d", s.oauthAuditPending.Load())
+				}
+			}
+		}
 		err = s.store.Close()
 	})
 	return err
@@ -125,11 +146,107 @@ func (s *Server) Backup(path string) error {
 	return s.store.Backup(path)
 }
 
+type oauthAuditEnvelope struct {
+	record     store.AuditRecord
+	enqueuedAt time.Time
+}
+
+func (s *Server) startOAuthAuditWorkers() {
+	s.oauthAuditQueue = make(chan oauthAuditEnvelope, 256)
+	s.oauthAuditDone = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	s.oauthAuditCancel = cancel
+	go func() {
+		defer close(s.oauthAuditDone)
+		ticker := time.NewTicker(store.AuditPruneInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case envelope, ok := <-s.oauthAuditQueue:
+				if !ok {
+					return
+				}
+				if ctx.Err() != nil {
+					s.oauthAuditPending.Add(-1)
+					continue
+				}
+				envelope.record.AuditQueueDelayMS = time.Since(envelope.enqueuedAt).Milliseconds()
+				persistCtx, persistCancel := context.WithTimeout(ctx, 2*time.Second)
+				persistStarted := time.Now()
+				err := s.store.RecordOAuthEventContext(persistCtx, envelope.record)
+				persistCancel()
+				s.oauthAuditPending.Add(-1)
+				if err != nil {
+					log.Printf("oauth audit persistence failed request_id=%s endpoint=%s queue_delay_ms=%d persist_ms=%d error=%v", requestIDOrDash(envelope.record.RequestID), safeAuditValue(envelope.record.Endpoint), envelope.record.AuditQueueDelayMS, time.Since(persistStarted).Milliseconds(), err)
+				}
+			case <-ticker.C:
+				pruneCtx, pruneCancel := context.WithTimeout(ctx, 2*time.Second)
+				if err := s.store.PruneAuditEventsContext(pruneCtx, time.Now().UTC().Add(-store.AuditRetention)); err != nil {
+					log.Printf("audit retention cleanup failed error=%v", err)
+				}
+				pruneCancel()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+func (s *Server) enqueueOAuthAudit(record store.AuditRecord) {
+	envelope := oauthAuditEnvelope{record: record, enqueuedAt: time.Now()}
+	s.oauthAuditPending.Add(1)
+	select {
+	case s.oauthAuditQueue <- envelope:
+	default:
+		s.oauthAuditPending.Add(-1)
+		dropped := s.oauthAuditDropped.Add(1)
+		log.Printf("oauth audit queue full; dropping event request_id=%s endpoint=%s dropped=%d", requestIDOrDash(record.RequestID), safeAuditValue(record.Endpoint), dropped)
+	}
+}
+
+func (s *Server) flushOAuthAudit(ctx context.Context) error {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if s.oauthAuditPending.Load() == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func oauthTimeoutMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isOAuthRequestPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		auth.NoStore(w)
+		ctx, cancel := context.WithTimeout(r.Context(), auth.OAuthDatabaseTimeout)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func isOAuthRequestPath(requestPath string) bool {
+	return strings.HasPrefix(requestPath, "/oauth/") ||
+		requestPath == "/.well-known/oauth-authorization-server" ||
+		strings.HasPrefix(requestPath, "/.well-known/oauth-protected-resource/")
+}
+
 func (s *Server) routes() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	// Keep the timeout and audit wrappers outside CORS so even handled
+	// preflight requests are bounded and visible in the OAuth diagnostics.
+	r.Use(oauthTimeoutMiddleware)
+	r.Use(s.oauthAuditMiddleware)
 	r.Use(chatGPTCORS)
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -151,7 +268,6 @@ func (s *Server) routes() http.Handler {
 			next.ServeHTTP(w, req)
 		})
 	})
-	r.Use(s.oauthAuditMiddleware)
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok\n")
@@ -160,9 +276,14 @@ func (s *Server) routes() http.Handler {
 
 	r.Get("/.well-known/oauth-authorization-server", s.auth.AuthorizationServerMetadata)
 	r.Get("/.well-known/oauth-protected-resource/mcp/{project_id}", func(w http.ResponseWriter, r *http.Request) {
+		auth.NoStore(w)
 		projectID := chi.URLParam(r, "project_id")
-		if _, err := s.store.GetProject(projectID); err != nil {
-			http.NotFound(w, r)
+		if _, err := s.store.GetProjectContext(r.Context(), projectID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				http.NotFound(w, r)
+			} else {
+				auth.WriteOAuthError(w, r, auth.DatabaseOAuthError(r.Context(), err))
+			}
 			return
 		}
 		s.auth.ProtectedResource(w, r, projectID)
@@ -276,8 +397,13 @@ func chatGPTCORS(next http.Handler) http.Handler {
 		w.Header().Add("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Last-Event-ID, Mcp-Protocol-Version, Mcp-Session-Id")
-		w.Header().Set("Access-Control-Expose-Headers", "Last-Event-ID, Mcp-Session-Id, WWW-Authenticate")
-		w.Header().Set("Access-Control-Max-Age", "600")
+		w.Header().Set("Access-Control-Expose-Headers", "Last-Event-ID, Mcp-Session-Id, WWW-Authenticate, X-Request-ID")
+		if isOAuthRequestPath(r.URL.Path) {
+			auth.NoStore(w)
+			w.Header().Set("Access-Control-Max-Age", "0")
+		} else {
+			w.Header().Set("Access-Control-Max-Age", "600")
+		}
 
 		if r.Method == http.MethodOptions {
 			requestedMethod := r.Header.Get("Access-Control-Request-Method")
@@ -311,10 +437,12 @@ func isChatGPTOrigin(raw string) bool {
 }
 
 func (s *Server) oauthAuthorizePage(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.auth.ValidateAuthorizationRequest(r.URL.Query()); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if _, err := s.auth.ValidateAuthorizationRequestContext(r.Context(), r.URL.Query()); err != nil {
+		auth.NoStore(w)
+		auth.WriteOAuthError(w, r, err)
 		return
 	}
+	auth.NoStore(w)
 	// Browsers apply form-action to the redirect after the consent POST too.
 	// Permit only this validated callback origin, while keeping other pages
 	// restricted to same-origin submissions.
@@ -385,9 +513,10 @@ func (s *Server) serveFrontend(w http.ResponseWriter, r *http.Request) {
 	if requestPath == "index.html" {
 		w.Header().Set("Cache-Control", "no-cache")
 		if r.URL.Path == "/oauth/authorize" {
-			display, err := s.auth.AuthorizationDisplay(r.URL.Query())
+			auth.NoStore(w)
+			display, err := s.auth.AuthorizationDisplayContext(r.Context(), r.URL.Query())
 			if err != nil {
-				http.Error(w, "invalid authorization request", http.StatusBadRequest)
+				auth.WriteOAuthError(w, r, err)
 				return
 			}
 			payload, _ := json.Marshal(display)
@@ -417,8 +546,9 @@ const auditCategoryOAuth = "oauth"
 
 type oauthAuditWriter struct {
 	http.ResponseWriter
-	status int
-	body   bytes.Buffer
+	status      int
+	body        bytes.Buffer
+	outputBytes int64
 }
 
 func (w *oauthAuditWriter) WriteHeader(status int) {
@@ -434,14 +564,16 @@ func (w *oauthAuditWriter) Write(p []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	original := p
-	if w.body.Len() < 4096 {
+	if w.status >= http.StatusBadRequest && w.body.Len() < 4096 {
 		remaining := 4096 - w.body.Len()
 		if len(p) > remaining {
 			p = p[:remaining]
 		}
 		_, _ = w.body.Write(p)
 	}
-	return w.ResponseWriter.Write(original)
+	n, err := w.ResponseWriter.Write(original)
+	w.outputBytes += int64(n)
+	return n, err
 }
 
 func (w *oauthAuditWriter) Unwrap() http.ResponseWriter {
@@ -458,6 +590,14 @@ func (s *Server) oauthAuditMiddleware(next http.Handler) http.Handler {
 		started := time.Now()
 		diagnostic := auth.NewOAuthDiagnostic()
 		r = auth.WithOAuthDiagnostic(r, diagnostic)
+		bodyCounter := &countingReadCloser{ReadCloser: r.Body}
+		if r.Body != nil {
+			r.Body = bodyCounter
+		}
+		requestID := safeAuditValue(middleware.GetReqID(r.Context()))
+		if requestID != "" {
+			w.Header().Set("X-Request-ID", requestID)
+		}
 		recorder := &oauthAuditWriter{ResponseWriter: w}
 		next.ServeHTTP(recorder, r)
 		status := recorder.status
@@ -465,24 +605,13 @@ func (s *Server) oauthAuditMiddleware(next http.Handler) http.Handler {
 			status = http.StatusOK
 		}
 
-		grantType := r.Form.Get("grant_type")
-		if grantType == "" {
-			grantType = r.URL.Query().Get("grant_type")
-		}
-		clientID := r.Form.Get("client_id")
-		if clientID == "" {
-			clientID = r.URL.Query().Get("client_id")
-		}
+		grantType := oauthAuditFormValue(r, "grant_type")
+		clientID := oauthAuditFormValue(r, "client_id")
 		code, hasError := oauthAuditError(status, recorder.body.Bytes(), recorder.Header().Get("Location"))
-		if diagnostic.Code != "" {
-			code = safeAuditValue(diagnostic.Code)
-			hasError = true
-		}
 		outcome := "ok"
 		if hasError {
 			outcome = "error"
 		}
-		requestID := safeAuditValue(middleware.GetReqID(r.Context()))
 		if requestID == "" {
 			requestID = safeAuditValue(r.Header.Get("X-Request-ID"))
 		}
@@ -492,30 +621,59 @@ func (s *Server) oauthAuditMiddleware(next http.Handler) http.Handler {
 		}
 		duration := time.Since(started)
 		record := store.AuditRecord{
-			Method:       r.Method,
-			Category:     auditCategoryOAuth,
-			Outcome:      outcome,
-			Code:         code,
-			Duration:     duration,
-			RequestID:    requestID,
-			Endpoint:     r.URL.Path,
-			GrantType:    safeAuditValue(grantType),
-			ClientIDHash: clientIDHash,
-			HTTPStatus:   status,
+			Method:         r.Method,
+			Category:       auditCategoryOAuth,
+			Outcome:        outcome,
+			Code:           code,
+			Duration:       duration,
+			InputBytes:     bodyCounter.bytes,
+			OutputBytes:    recorder.outputBytes,
+			RequestID:      requestID,
+			Endpoint:       r.URL.Path,
+			GrantType:      safeAuditValue(grantType),
+			ClientIDHash:   clientIDHash,
+			HTTPStatus:     status,
+			DiagnosticCode: safeAuditValue(diagnostic.Code),
 		}
-		log.Printf("oauth request_id=%s endpoint=%s grant_type=%s client_id_hash=%s status=%d outcome=%s code=%s duration_ms=%d", requestIDOrDash(requestID), r.URL.Path, safeAuditValue(grantType), clientIDHashOrDash(clientIDHash), status, outcome, safeAuditValue(code), duration.Milliseconds())
-		if err := s.store.RecordOAuthEvent(record); err != nil {
-			log.Printf("oauth audit persistence failed request_id=%s endpoint=%s error=%v", requestIDOrDash(requestID), r.URL.Path, err)
-		}
+		log.Printf("oauth request_id=%s endpoint=%s method=%s grant_type=%s client_id_hash=%s status=%d outcome=%s code=%s diagnostic_code=%s handler_ms=%d input_bytes=%d output_bytes=%d", requestIDOrDash(requestID), safeAuditValue(r.URL.Path), r.Method, safeAuditValue(grantType), clientIDHashOrDash(clientIDHash), status, outcome, safeAuditValue(code), safeAuditValue(diagnostic.Code), duration.Milliseconds(), bodyCounter.bytes, recorder.outputBytes)
+		s.enqueueOAuthAudit(record)
 	})
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	bytes int64
+}
+
+func (r *countingReadCloser) Read(p []byte) (int, error) {
+	if r.ReadCloser == nil {
+		return 0, io.EOF
+	}
+	n, err := r.ReadCloser.Read(p)
+	r.bytes += int64(n)
+	return n, err
+}
+
+func oauthAuditFormValue(r *http.Request, key string) string {
+	if r.PostForm != nil {
+		if value := r.PostForm.Get(key); value != "" {
+			return value
+		}
+	}
+	if r.Form != nil {
+		if value := r.Form.Get(key); value != "" {
+			return value
+		}
+	}
+	return r.URL.Query().Get(key)
 }
 
 func isOAuthAuditEndpoint(path string) bool {
 	switch path {
-	case "/oauth/authorize", "/oauth/register", "/oauth/token", "/oauth/revoke":
+	case "/oauth/authorize", "/oauth/register", "/oauth/token", "/oauth/revoke", "/.well-known/oauth-authorization-server":
 		return true
 	default:
-		return false
+		return strings.HasPrefix(path, "/.well-known/oauth-protected-resource/")
 	}
 }
 
@@ -589,12 +747,16 @@ func (s *Server) allowAgentRate(r *http.Request, prefix string, max int, window 
 func (s *Server) mcpAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		projectID := chi.URLParam(r, "project_id")
-		if _, err := s.store.GetProject(projectID); err != nil {
-			http.NotFound(w, r)
+		if _, err := s.store.GetProjectContext(r.Context(), projectID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				http.NotFound(w, r)
+			} else {
+				auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+			}
 			return
 		}
 		resource := s.auth.ProjectResource(projectID)
-		claims, err := s.auth.AuthenticateBearer(r, resource, "")
+		claims, err := s.auth.AuthenticateBearerContext(r.Context(), r, resource, "")
 		if err != nil {
 			metadata := s.cfg.PublicURL + "/.well-known/oauth-protected-resource/mcp/" + url.PathEscape(projectID)
 			challenge := `Bearer resource_metadata="` + metadata + `"`
@@ -743,7 +905,7 @@ func (s *Server) auditMCPMiddleware(projectID string) mcp.Middleware {
 				outcome = "error"
 				code = "TOOL_ERROR"
 			}
-			_ = s.store.RecordMCPEvent(store.AuditRecord{
+			_ = s.store.RecordMCPEventContext(ctx, store.AuditRecord{
 				ProjectID:    projectID,
 				MountID:      mountID,
 				Tool:         tool,
@@ -1545,7 +1707,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.stopProjectProcesses(id)
-	_ = s.auth.RevokeResourceTokens(s.auth.ProjectResource(id))
+	_ = s.auth.RevokeResourceTokensContext(r.Context(), s.auth.ProjectResource(id))
 	if err := s.store.DeleteProject(id); err != nil {
 		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

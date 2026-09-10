@@ -144,6 +144,91 @@ func TestAuthorizationPKCEAndResourceBinding(t *testing.T) {
 	}
 }
 
+func TestProjectMCPBearerTokenLifecycleAndIsolation(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	project, err := db.CreateProject("Bearer project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProject, err := db.CreateProject("Other bearer project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(db, "https://mcpc.example.com", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstRaw, _, err := svc.IssueMCPTokenContext(context.Background(), project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(firstRaw, "mcpc_pat_") {
+		t.Fatalf("unexpected project bearer token format: %q", firstRaw)
+	}
+	var persistedHash string
+	if err := db.DB().QueryRow(`SELECT token_hash FROM mcp_tokens WHERE project_id=?`, project.ID).Scan(&persistedHash); err != nil {
+		t.Fatal(err)
+	}
+	if persistedHash == firstRaw || persistedHash != store.HashSecret(firstRaw) {
+		t.Fatalf("project bearer token was not stored as its SHA-256 hash: %q", persistedHash)
+	}
+
+	authenticate := func(raw, resource, query string) (*Claims, error) {
+		req := httptest.NewRequest(http.MethodGet, "/mcp/"+project.ID+query, nil)
+		req.Header.Set("Authorization", "Bearer "+raw)
+		return svc.AuthenticateBearerContext(context.Background(), req, resource, "files.read")
+	}
+	claims, err := authenticate(firstRaw, svc.ProjectResource(project.ID), "")
+	if err != nil {
+		t.Fatalf("valid project bearer token rejected: %v", err)
+	}
+	if claims.ClientID != "mcp_token:"+project.ID || claims.Resource != svc.ProjectResource(project.ID) || claims.Expires != (time.Time{}) {
+		t.Fatalf("unexpected project bearer claims: %#v", claims)
+	}
+	for _, scope := range strings.Fields(ProjectMCPTokenScope()) {
+		if !claims.Scopes[scope] {
+			t.Fatalf("project bearer token missing default scope %q: %#v", scope, claims.Scopes)
+		}
+	}
+	if _, err := authenticate(firstRaw, svc.ProjectResource(otherProject.ID), ""); err == nil {
+		t.Fatal("project bearer token must not authenticate against another project resource")
+	}
+	queryOnly := httptest.NewRequest(http.MethodGet, "/mcp/"+project.ID+"?access_token="+url.QueryEscape(firstRaw), nil)
+	if _, err := svc.AuthenticateBearerContext(context.Background(), queryOnly, svc.ProjectResource(project.ID), "files.read"); err == nil {
+		t.Fatal("query-string bearer tokens must not be accepted")
+	}
+	if _, err := authenticate(firstRaw, svc.ProjectResource(project.ID), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	secondRaw, _, err := svc.IssueMCPTokenContext(context.Background(), project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondRaw == firstRaw {
+		t.Fatal("rotation generated the same project bearer token")
+	}
+	if _, err := authenticate(firstRaw, svc.ProjectResource(project.ID), ""); err == nil {
+		t.Fatal("rotating a project bearer token must invalidate the old token")
+	}
+	if _, err := authenticate(secondRaw, svc.ProjectResource(project.ID), ""); err != nil {
+		t.Fatalf("rotated project bearer token rejected: %v", err)
+	}
+
+	if err := svc.RevokeMCPTokenContext(context.Background(), project.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authenticate(secondRaw, svc.ProjectResource(project.ID), ""); err == nil {
+		t.Fatal("revoking a project bearer token must invalidate it")
+	}
+}
+
 func TestConcurrentRefreshRequestsBothSucceed(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
 	if err != nil {

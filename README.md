@@ -9,14 +9,14 @@ Model Context Protocol endpoint while Luna keeps the connection outbound.
 Build both binaries:
 
 ```sh
-make build VERSION=0.2.6
+make build VERSION=0.3.0
 ```
 
 To serve local macOS/Linux installer downloads as well, build the four Luna
 artifacts and their checksum manifest:
 
 ```sh
-make build-luna VERSION=0.2.6
+make build-luna VERSION=0.3.0
 ```
 
 Run terra locally:
@@ -37,7 +37,7 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses the fixed published `0.2.6` image and only requires
+The GHCR Compose file uses the fixed published `0.3.0` image and only requires
 `MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
 so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 port `8080` to the container's plain HTTP port 8080 and persists the SQLite
@@ -83,11 +83,11 @@ and write packages.
 Create and push a release tag from a clean checkout:
 
 ```sh
-git tag -a v0.2.6 -m "Release v0.2.6"
+git tag -a v0.3.0 -m "Release v0.3.0"
 git push origin main --follow-tags
 ```
 
-The workflow publishes `ghcr.io/<owner>/<repository>` with `0.2.6`, `0.2`,
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.3.0`, `0.3`,
 and `latest` tags. GitHub may keep a newly published package private until its
 package visibility is changed in the repository's Packages settings. The
 workflow also supports manual dispatch with a version input for retrying a
@@ -108,6 +108,33 @@ release when needed.
 The public OAuth/MCP endpoints allow browser CORS only for `chatgpt.com`,
 `chat.openai.com`, and their HTTPS subdomains so ChatGPT connector setup and
 token refresh can complete in the web client.
+
+### Project Bearer connection tokens
+
+The project detail page can create a standard Streamable HTTP bearer credential
+for MCP clients that support a fixed `Authorization` header or Bearer/API key
+field. The resulting configuration is:
+
+```text
+MCP URL:    https://your-domain.example/mcp/{project_id}
+Header:     Authorization: Bearer <token>
+```
+
+The administrator-only token APIs are `GET`, `POST`, and `DELETE` at
+`/api/v1/projects/{project_id}/mcp-token`. They use the existing administrator
+session and CSRF protection. A project has at most one active token: generating
+or rotating a token immediately invalidates the previous one, and revocation is
+permanent until a new token is generated. The plaintext is returned only by the
+create/rotate response and is not shown again after the page is refreshed; Terra
+stores only its SHA-256 hash. The token has the complete MCP scope set, while
+the read, write, execute, HTTP, and tunnel permissions of each mount still
+apply. Tokens in URL query parameters are not supported.
+
+OAuth remains available for clients that need the discovery and authorization
+flow. ChatGPT web uses remote MCP tools provided by its connector/plugin
+surface and does not read local Codex configuration, so whether a particular
+ChatGPT web account exposes a Bearer/API key field must be confirmed in that
+account's connector UI. See the [official ChatGPT MCP documentation](https://learn.chatgpt.com/zh-Hans/docs/extend/mcp).
 
 ### Public tunnels
 

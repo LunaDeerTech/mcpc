@@ -221,6 +221,53 @@ func (a *Service) ProtectedResourceMetadata(projectID string) map[string]any {
 func scopeList() []string {
 	return []string{"files.read", "files.write", "commands.execute", "http.fetch", "tunnels.manage"}
 }
+
+// ProjectMCPTokenScope is the default scope granted to the manually managed
+// project bearer token. Individual tools still enforce each mount's
+// permissions after this project-level scope check.
+func ProjectMCPTokenScope() string {
+	return strings.Join(scopeList(), " ")
+}
+
+// IssueMCPToken creates or replaces the single manually managed bearer token
+// for a project. The raw token is returned only to the caller that generated
+// it; the store persists only its hash.
+func (a *Service) IssueMCPToken(projectID string) (string, time.Time, error) {
+	return a.IssueMCPTokenContext(context.Background(), projectID)
+}
+
+func (a *Service) IssueMCPTokenContext(ctx context.Context, projectID string) (string, time.Time, error) {
+	raw, err := randomToken(32)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	raw = "mcpc_pat_" + raw
+	createdAt := time.Now().UTC()
+	if err := a.Store.ReplaceMCPToken(ctx, projectID, store.HashSecret(raw), ProjectMCPTokenScope(), createdAt); err != nil {
+		return "", time.Time{}, err
+	}
+	return raw, createdAt, nil
+}
+
+// MCPTokenCreatedAt returns the creation time of the active project token.
+// sql.ErrNoRows means no token is currently configured.
+func (a *Service) MCPTokenCreatedAt(projectID string) (time.Time, error) {
+	return a.MCPTokenCreatedAtContext(context.Background(), projectID)
+}
+
+func (a *Service) MCPTokenCreatedAtContext(ctx context.Context, projectID string) (time.Time, error) {
+	return a.Store.MCPTokenCreatedAt(ctx, projectID)
+}
+
+// RevokeMCPToken invalidates the manually managed project bearer token.
+func (a *Service) RevokeMCPToken(projectID string) error {
+	return a.RevokeMCPTokenContext(context.Background(), projectID)
+}
+
+func (a *Service) RevokeMCPTokenContext(ctx context.Context, projectID string) error {
+	return a.Store.RevokeMCPToken(ctx, projectID)
+}
+
 func (a *Service) AuthorizationMetadata() map[string]any {
 	return map[string]any{
 		"issuer": a.Issuer,
@@ -1547,16 +1594,34 @@ func (a *Service) AuthenticateBearerContext(ctx context.Context, r *http.Request
 	if raw == "" {
 		return nil, errors.New("missing bearer token")
 	}
+	tokenHash := store.HashSecret(raw)
 	var clientID, storedResource, scope, expires, revoked string
-	err := a.Store.DB().QueryRowContext(ctx, `SELECT client_id,resource,scope,expires_at,revoked_at FROM oauth_tokens WHERE token_hash=?`, store.HashSecret(raw)).Scan(&clientID, &storedResource, &scope, &expires, &revoked)
-	if err != nil || revoked != "" || !future(expires) || storedResource != resource {
+	err := a.Store.DB().QueryRowContext(ctx, `SELECT client_id,resource,scope,expires_at,revoked_at FROM oauth_tokens WHERE token_hash=?`, tokenHash).Scan(&clientID, &storedResource, &scope, &expires, &revoked)
+	if err == nil {
+		if revoked != "" || !future(expires) || storedResource != resource {
+			return nil, errors.New("invalid bearer token")
+		}
+		return claimsForBearer(clientID, storedResource, scope, expires, required)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("invalid bearer token")
 	}
-	claims := &Claims{ClientID: clientID, Resource: storedResource, Scopes: make(map[string]bool)}
+
+	projectToken, err := a.Store.FindMCPTokenByHash(ctx, tokenHash)
+	if err != nil || projectToken == nil || a.ProjectResource(projectToken.ProjectID) != resource {
+		return nil, errors.New("invalid bearer token")
+	}
+	return claimsForBearer("mcp_token:"+projectToken.ProjectID, resource, projectToken.Scope, "", required)
+}
+
+func claimsForBearer(clientID, resource, scope, expires, required string) (*Claims, error) {
+	claims := &Claims{ClientID: clientID, Resource: resource, Scopes: make(map[string]bool)}
 	for _, item := range strings.Fields(scope) {
 		claims.Scopes[item] = true
 	}
-	claims.Expires, _ = time.Parse(time.RFC3339Nano, expires)
+	if expires != "" {
+		claims.Expires, _ = time.Parse(time.RFC3339Nano, expires)
+	}
 	if required != "" && !claims.Scopes[required] {
 		return nil, fmt.Errorf("missing scope %s", required)
 	}

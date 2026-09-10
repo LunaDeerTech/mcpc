@@ -132,7 +132,7 @@ func Enroll(ctx context.Context, terraURL, token, configPath string) (*Client, e
 	return client, nil
 }
 
-func defaultLunaVersion() string { return "0.2.6" }
+func defaultLunaVersion() string { return "0.3.0" }
 
 func (c *Client) Save() error {
 	if c.ConfigPath == "" {

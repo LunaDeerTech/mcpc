@@ -60,6 +60,82 @@ func TestEnrollmentMountAndBackup(t *testing.T) {
 	}
 }
 
+func TestMCPTokenPersistenceRotationRevocationAndCascade(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	project, err := s.CreateProject("Bearer token project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := s.MCPTokenCreatedAt(ctx, project.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("new project should not have a bearer token: %v", err)
+	}
+
+	createdAt := time.Date(2026, 9, 11, 1, 2, 3, 0, time.UTC)
+	firstRaw := "mcpc_pat_first-secret"
+	firstHash := HashSecret(firstRaw)
+	if err := s.ReplaceMCPToken(ctx, project.ID, firstHash, "files.read files.write", createdAt); err != nil {
+		t.Fatal(err)
+	}
+	record, err := s.FindMCPTokenByHash(ctx, firstHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.ProjectID != project.ID || record.Scope != "files.read files.write" || !record.CreatedAt.Equal(createdAt) {
+		t.Fatalf("unexpected bearer token record: %#v", record)
+	}
+	var persistedHash string
+	if err := s.DB().QueryRow(`SELECT token_hash FROM mcp_tokens WHERE project_id=?`, project.ID).Scan(&persistedHash); err != nil {
+		t.Fatal(err)
+	}
+	if persistedHash != firstHash || persistedHash == firstRaw {
+		t.Fatalf("bearer token must be persisted as a hash: %q", persistedHash)
+	}
+
+	secondRaw := "mcpc_pat_second-secret"
+	secondHash := HashSecret(secondRaw)
+	secondCreatedAt := createdAt.Add(time.Minute)
+	if err := s.ReplaceMCPToken(ctx, project.ID, secondHash, "files.read", secondCreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FindMCPTokenByHash(ctx, firstHash); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("rotation should invalidate the old hash: %v", err)
+	}
+	record, err = s.FindMCPTokenByHash(ctx, secondHash)
+	if err != nil || record.ProjectID != project.ID || record.Scope != "files.read" || !record.CreatedAt.Equal(secondCreatedAt) {
+		t.Fatalf("rotation did not persist the new token: record=%#v err=%v", record, err)
+	}
+
+	if err := s.RevokeMCPToken(ctx, project.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FindMCPTokenByHash(ctx, secondHash); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("revocation should remove the active token: %v", err)
+	}
+	if err := s.RevokeMCPToken(ctx, project.ID); err != nil {
+		t.Fatalf("revocation should be idempotent: %v", err)
+	}
+
+	if err := s.ReplaceMCPToken(ctx, project.ID, secondHash, "files.read", secondCreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProject(project.ID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM mcp_tokens WHERE project_id=?`, project.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("project deletion should cascade to bearer tokens, got %d", count)
+	}
+}
+
 func TestMountMetadataAndDuplicateAliases(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "mcpc.db"))
 	if err != nil {
@@ -225,7 +301,7 @@ VALUES('legacy-audit', '2026-09-09T00:00:00Z', 'legacy-project', 'legacy-runtime
 	if replayCount != 0 {
 		t.Fatalf("legacy OAuth replay count should start at zero: %d", replayCount)
 	}
-	for _, version := range []int{7, 8} {
+	for _, version := range []int{7, 8, 9} {
 		var count int
 		if err := s.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version=?`, version).Scan(&count); err != nil {
 			t.Fatal(err)

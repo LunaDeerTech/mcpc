@@ -7,6 +7,8 @@ import type {
   EnrollmentResult,
   Luna,
   Mount,
+  MCPTokenResult,
+  MCPTokenStatus,
   Overview,
   Project,
   SessionResult,
@@ -158,6 +160,14 @@ export const renameProject = (id: string, name: string) =>
   });
 export const deleteProject = (id: string) =>
   api<{ deleted: boolean }>(`/api/v1/projects/${id}`, { method: "DELETE" });
+export const getMCPToken = (id: string) =>
+  api<MCPTokenStatus>(`/api/v1/projects/${id}/mcp-token`);
+export const issueMCPToken = (id: string) =>
+  api<MCPTokenResult>(`/api/v1/projects/${id}/mcp-token`, { method: "POST" });
+export const revokeMCPToken = (id: string) =>
+  api<{ revoked: boolean }>(`/api/v1/projects/${id}/mcp-token`, {
+    method: "DELETE",
+  });
 export const listMounts = (id: string) =>
   api<Mount[]>(`/api/v1/projects/${id}/mounts`);
 export const addMount = (projectId: string, payload: Record<string, unknown>) =>

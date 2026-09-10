@@ -9,6 +9,9 @@ The proxy must:
 
 - preserve the `Host` only for ordinary routing; OAuth issuer/audience always
   come from `MCPC_PUBLIC_URL`;
+- preserve the incoming `Authorization` header for `/mcp/*`; this is required
+  for project Bearer tokens, and the proxy must not replace it with its own
+  credential;
 - forward `OPTIONS` and preserve `Access-Control-*` response headers for the
   public `/mcp/*`, `/oauth/*`, and `/.well-known/*` endpoints; Terra restricts
   browser CORS to the official ChatGPT/Codex origins;
@@ -27,6 +30,7 @@ location / {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
     proxy_set_header X-Forwarded-Proto https;
     proxy_buffering off;
 }

@@ -953,6 +953,51 @@ select:disabled {
 .endpoint-panel code {
   color: #175cd3;
 }
+.endpoint-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+.endpoint-heading h2 {
+  margin-bottom: 0;
+}
+.endpoint-heading p,
+.endpoint-help {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+.endpoint-heading p {
+  margin-top: 4px;
+}
+.endpoint-help {
+  margin-top: 8px;
+  max-width: 760px;
+}
+.endpoint-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.bearer-panel > small {
+  display: block;
+  color: var(--muted);
+  margin-top: 10px;
+}
+.token-usage {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f9ff;
+  color: var(--muted);
+  font-size: 12px;
+}
+.token-usage code {
+  overflow-wrap: anywhere;
+}
 .device-info {
   padding: 20px 24px;
 }
@@ -2080,6 +2125,12 @@ select:disabled {
   }
   .endpoint-panel {
     padding: 16px;
+  }
+  .endpoint-heading {
+    flex-wrap: wrap;
+  }
+  .endpoint-heading .status-badge {
+    margin-left: auto;
   }
   .value-field {
     flex-wrap: wrap;

@@ -41,7 +41,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.2.6"
+const defaultVersion = "0.3.0"
 
 type Config struct {
 	ListenAddr       string
@@ -338,6 +338,9 @@ func (s *Server) routes() http.Handler {
 		api.Post("/projects/{project_id}", s.renameProject)
 		api.Delete("/projects/{project_id}", s.deleteProject)
 		api.Post("/projects/{project_id}/delete", s.deleteProject)
+		api.Get("/projects/{project_id}/mcp-token", s.mcpTokenStatus)
+		api.Post("/projects/{project_id}/mcp-token", s.issueMCPToken)
+		api.Delete("/projects/{project_id}/mcp-token", s.revokeMCPToken)
 		api.Get("/projects/{project_id}/mounts", s.listMounts)
 		api.Post("/projects/{project_id}/mounts", s.addMount)
 		api.Patch("/projects/{project_id}/mounts/{mount_id}", s.updateMount)
@@ -763,7 +766,7 @@ func (s *Server) mcpAuth(next http.Handler) http.Handler {
 			if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
 				challenge += `, error="invalid_token", error_description="The access token is invalid or expired"`
 			}
-			challenge += `, scope="files.read files.write commands.execute http.fetch tunnels.manage"`
+			challenge += `, scope="` + auth.ProjectMCPTokenScope() + `"`
 			w.Header().Set("WWW-Authenticate", challenge)
 			auth.JSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token", "error_description": err.Error()})
 			return
@@ -1561,6 +1564,69 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request) {
 	auth.JSON(w, http.StatusOK, projects)
 }
 
+func (s *Server) projectForMCPToken(w http.ResponseWriter, r *http.Request) (*store.Project, bool) {
+	project, err := s.store.GetProjectContext(r.Context(), chi.URLParam(r, "project_id"))
+	if err == nil {
+		return project, true
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "project not found"})
+		return nil, false
+	}
+	auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+	return nil, false
+}
+
+func (s *Server) mcpTokenStatus(w http.ResponseWriter, r *http.Request) {
+	auth.NoStore(w)
+	project, ok := s.projectForMCPToken(w, r)
+	if !ok {
+		return
+	}
+	createdAt, err := s.auth.MCPTokenCreatedAtContext(r.Context(), project.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		auth.JSON(w, http.StatusOK, map[string]any{"active": false})
+		return
+	}
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]any{"active": true, "created_at": createdAt})
+}
+
+func (s *Server) issueMCPToken(w http.ResponseWriter, r *http.Request) {
+	auth.NoStore(w)
+	project, ok := s.projectForMCPToken(w, r)
+	if !ok {
+		return
+	}
+	raw, createdAt, err := s.auth.IssueMCPTokenContext(r.Context(), project.ID)
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	auth.JSON(w, http.StatusCreated, map[string]any{
+		"token":      raw,
+		"mcp_url":    s.auth.ProjectResource(project.ID),
+		"scope":      auth.ProjectMCPTokenScope(),
+		"created_at": createdAt,
+	})
+}
+
+func (s *Server) revokeMCPToken(w http.ResponseWriter, r *http.Request) {
+	auth.NoStore(w)
+	project, ok := s.projectForMCPToken(w, r)
+	if !ok {
+		return
+	}
+	if err := s.auth.RevokeMCPTokenContext(r.Context(), project.ID); err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"revoked": true})
+}
+
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	page, pageErr := auditQueryInt(query.Get("page"), 1)
@@ -1708,6 +1774,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.stopProjectProcesses(id)
 	_ = s.auth.RevokeResourceTokensContext(r.Context(), s.auth.ProjectResource(id))
+	_ = s.auth.RevokeMCPTokenContext(r.Context(), id)
 	if err := s.store.DeleteProject(id); err != nil {
 		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

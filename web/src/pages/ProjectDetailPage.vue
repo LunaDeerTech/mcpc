@@ -6,6 +6,7 @@ import {
   Pencil,
   Trash2,
   FolderOpen,
+  KeyRound,
 } from "lucide-vue-next";
 import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -19,11 +20,14 @@ import {
   deleteMount,
   renameProject,
   deleteProject,
+  getMCPToken,
+  issueMCPToken,
+  revokeMCPToken,
   browseLuna,
   listTunnels,
   closeTunnel,
 } from "../api";
-import type { Mount, DirectoryResult } from "../types";
+import type { MCPTokenResult, Mount, DirectoryResult } from "../types";
 import { usePageData } from "../composables/pageData";
 import {
   initialPermissions,
@@ -52,15 +56,16 @@ const route = useRoute(),
   { show } = useToast();
 const id = computed(() => String(route.params.id));
 const { data, loading, error, updated, refresh } = usePageData(async () => {
-  const [projects, mounts, lunas, tunnels] = await Promise.all([
+  const [projects, mounts, lunas, tunnels, mcpToken] = await Promise.all([
     listProjects(),
     listMounts(id.value),
     listLunas(),
     listTunnels(id.value),
+    getMCPToken(id.value),
   ]);
   const project = projects.find((p) => p.id === id.value);
   if (!project) throw new APIError("项目不存在", "NOT_FOUND", 404);
-  return { project, mounts, lunas, tunnels };
+  return { project, mounts, lunas, tunnels, mcpToken };
 }, id);
 const online = computed(
     () => data.value?.lunas.filter((l) => l.online && !l.revoked) || [],
@@ -276,6 +281,68 @@ async function destroy() {
     saving.value = false;
   }
 }
+const tokenModalOpen = ref(false),
+  tokenRevokeOpen = ref(false),
+  tokenResult = ref<MCPTokenResult | null>(null),
+  tokenError = ref(""),
+  tokenBusy = ref(false),
+  tokenModalTitle = computed(() =>
+    tokenResult.value
+      ? "Bearer 令牌已生成"
+      : data.value?.mcpToken.active
+        ? "轮换 Bearer 令牌"
+        : "生成 Bearer 令牌",
+  );
+function openTokenModal() {
+  tokenResult.value = null;
+  tokenError.value = "";
+  tokenModalOpen.value = true;
+}
+function closeTokenModal() {
+  if (tokenBusy.value) return;
+  tokenModalOpen.value = false;
+  tokenResult.value = null;
+  tokenError.value = "";
+}
+async function createMCPToken() {
+  if (tokenBusy.value) return;
+  tokenBusy.value = true;
+  tokenError.value = "";
+  try {
+    tokenResult.value = await issueMCPToken(id.value);
+    await refresh();
+  } catch (cause) {
+    tokenError.value =
+      cause instanceof Error ? cause.message : "生成令牌失败，请重试。";
+  } finally {
+    tokenBusy.value = false;
+  }
+}
+function openTokenRevoke() {
+  tokenError.value = "";
+  tokenRevokeOpen.value = true;
+}
+function closeTokenRevoke() {
+  if (tokenBusy.value) return;
+  tokenRevokeOpen.value = false;
+  tokenError.value = "";
+}
+async function revokeProjectMCPToken() {
+  if (tokenBusy.value) return;
+  tokenBusy.value = true;
+  tokenError.value = "";
+  try {
+    await revokeMCPToken(id.value);
+    tokenRevokeOpen.value = false;
+    show("Bearer 令牌已撤销", "success");
+    await refresh();
+  } catch (cause) {
+    tokenError.value =
+      cause instanceof Error ? cause.message : "撤销令牌失败，请重试。";
+  } finally {
+    tokenBusy.value = false;
+  }
+}
 const browseMount = ref<Mount | null>(null),
   result = ref<DirectoryResult | null>(null),
   browseError = ref(""),
@@ -374,6 +441,38 @@ async function closePublicTunnel(tunnelId: string) {
       ><section class="endpoint-panel">
         <h2>项目 MCP 地址</h2>
         <ValueField :value="data.project.mcp_url" label="地址" />
+      </section>
+      <section class="endpoint-panel bearer-panel">
+        <div class="endpoint-heading">
+          <div>
+            <h2>Bearer 连接令牌</h2>
+            <p>用于支持固定 Bearer/API key 认证的 MCP 客户端。</p>
+          </div>
+        <StatusBadge
+            v-if="data.mcpToken.active"
+            label="已启用"
+            tone="success"
+          />
+        </div>
+        <p class="endpoint-help">
+          在客户端粘贴上面的 MCP 地址并选择 Bearer/API key。令牌只在生成或轮换后显示一次；刷新页面后不会再次显示明文。
+        </p>
+        <div class="endpoint-actions">
+          <button class="button primary" @click="openTokenModal">
+            <KeyRound :size="17" />
+            {{ data.mcpToken.active ? "轮换令牌" : "生成令牌" }}
+          </button>
+          <button
+            v-if="data.mcpToken.active"
+            class="button danger small"
+            @click="openTokenRevoke"
+          >
+            撤销令牌
+          </button>
+        </div>
+        <small v-if="data.mcpToken.active && data.mcpToken.created_at">
+          创建于 {{ dateTime(data.mcpToken.created_at) }}
+        </small>
       </section>
       <section class="panel">
         <header class="panel-heading">
@@ -494,6 +593,85 @@ async function closePublicTunnel(tunnelId: string) {
       <p v-if="executeCount" class="inline-warning">
         有 {{ executeCount }} 个挂载允许执行命令。请仅将此项目地址提供给可信客户端。
       </p></template
+    >
+    <AppModal
+      :open="tokenModalOpen"
+      :title="tokenModalTitle"
+      :busy="tokenBusy"
+      @close="closeTokenModal"
+      ><div v-if="tokenResult" class="stack">
+        <p class="notice">
+          请立即复制并保存令牌。出于安全原因，关闭此窗口后不会再次显示明文。
+        </p>
+        <ValueField :value="tokenResult.token" label="令牌" full />
+        <ValueField :value="tokenResult.mcp_url" label="MCP 地址" />
+        <p class="token-usage">
+          请求头：<code>Authorization: Bearer &lt;token&gt;</code>
+        </p>
+      </div>
+      <div v-else class="stack">
+        <p v-if="data?.mcpToken.active" class="inline-warning">
+          轮换后，当前令牌会立即失效；已经配置该令牌的客户端需要更新凭证。
+        </p>
+        <p>
+          令牌默认包含项目 MCP 的完整 scope，但每个挂载目录的读写、执行、HTTP 和隧道权限仍会继续生效。
+        </p>
+        <p class="muted">
+          令牌不会自动过期；如有泄露风险，请在这里轮换或撤销。服务端只保存令牌的 SHA-256 hash。
+        </p>
+        <p v-if="tokenError" class="form-error" role="alert">
+          {{ tokenError }}
+        </p>
+      </div>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="tokenBusy"
+            @click="closeTokenModal"
+          >
+            {{ tokenResult ? "完成" : "取消" }}
+          </button>
+          <button
+            v-if="!tokenResult"
+            class="button primary"
+            :disabled="tokenBusy"
+            @click="createMCPToken"
+          >
+            {{ tokenBusy ? "生成中…" : data?.mcpToken.active ? "轮换并生成" : "生成令牌" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="tokenRevokeOpen"
+      title="撤销 Bearer 令牌"
+      :busy="tokenBusy"
+      @close="closeTokenRevoke"
+      ><p>
+        撤销后，使用当前令牌的 MCP 客户端会立即失去访问权限。之后可以重新生成一个新令牌。
+      </p>
+      <p v-if="tokenError" class="form-error" role="alert">
+        {{ tokenError }}
+      </p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="tokenBusy"
+            @click="closeTokenRevoke"
+          >
+            取消
+          </button>
+          <button
+            class="button danger"
+            :disabled="tokenBusy"
+            @click="revokeProjectMCPToken"
+          >
+            {{ tokenBusy ? "撤销中…" : "确认撤销" }}
+          </button>
+        </div></template
+      ></AppModal
     >
     <AppModal
       :open="addOpen"
@@ -770,7 +948,7 @@ async function closePublicTunnel(tunnelId: string) {
       @close="deleteOpen = false"
       ><p class="delete-target">{{ data?.project.name }}</p>
       <p>
-        删除后，项目的 OAuth token 会立即失效，在线 Luna
+        删除后，项目的 OAuth 和 Bearer token 会立即失效，在线 Luna
         上仍运行的托管进程也会被停止。此操作不可撤销。
       </p>
       <p v-if="deleteError" class="form-error" role="alert">

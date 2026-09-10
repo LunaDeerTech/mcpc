@@ -47,6 +47,15 @@ type Project struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// MCPTokenRecord contains only the persisted metadata needed to authenticate
+// a project bearer token. The raw token is intentionally never represented in
+// the store package.
+type MCPTokenRecord struct {
+	ProjectID string
+	Scope     string
+	CreatedAt time.Time
+}
+
 type Mount struct {
 	ID          string `json:"id"`
 	ProjectID   string `json:"project_id"`
@@ -265,7 +274,10 @@ CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DES
 	if err := s.migrateAuditEvents(); err != nil {
 		return err
 	}
-	return s.migrateOAuthTokens()
+	if err := s.migrateOAuthTokens(); err != nil {
+		return err
+	}
+	return s.migrateMCPTokens()
 }
 
 func (s *Store) migrateAuditEvents() error {
@@ -371,6 +383,20 @@ func (s *Store) migrateOAuthTokens() error {
 		return err
 	}
 	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(8,?)`, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) migrateMCPTokens() error {
+	if _, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS mcp_tokens (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);`); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(9,?)`, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -713,6 +739,51 @@ func (s *Store) ListProjects() ([]Project, error) {
 
 func (s *Store) DeleteProject(id string) error {
 	_, err := s.db.Exec(`DELETE FROM projects WHERE id=?`, id)
+	return err
+}
+
+// ReplaceMCPToken stores the single active bearer token for a project. The
+// caller supplies only the hash; replacing the row invalidates the previous
+// token atomically when the statement commits.
+func (s *Store) ReplaceMCPToken(ctx context.Context, projectID, tokenHash, scope string, createdAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO mcp_tokens(project_id,token_hash,scope,created_at)
+VALUES(?,?,?,?)
+ON CONFLICT(project_id) DO UPDATE SET token_hash=excluded.token_hash,scope=excluded.scope,created_at=excluded.created_at`,
+		projectID, tokenHash, scope, createdAt.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// FindMCPTokenByHash returns token metadata without ever returning the raw
+// bearer credential.
+func (s *Store) FindMCPTokenByHash(ctx context.Context, tokenHash string) (*MCPTokenRecord, error) {
+	var record MCPTokenRecord
+	var created string
+	if err := s.db.QueryRowContext(ctx, `SELECT project_id,scope,created_at FROM mcp_tokens WHERE token_hash=?`, tokenHash).Scan(&record.ProjectID, &record.Scope, &created); err != nil {
+		return nil, err
+	}
+	var err error
+	record.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
+// MCPTokenCreatedAt returns the active token's creation time. sql.ErrNoRows
+// means the project has not generated a token or its token was revoked.
+func (s *Store) MCPTokenCreatedAt(ctx context.Context, projectID string) (time.Time, error) {
+	var created string
+	if err := s.db.QueryRowContext(ctx, `SELECT created_at FROM mcp_tokens WHERE project_id=?`, projectID).Scan(&created); err != nil {
+		return time.Time{}, err
+	}
+	return time.Parse(time.RFC3339Nano, created)
+}
+
+// RevokeMCPToken removes the active bearer token. It is intentionally
+// idempotent so a repeated admin action cannot restore access.
+func (s *Store) RevokeMCPToken(ctx context.Context, projectID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM mcp_tokens WHERE project_id=?`, projectID)
 	return err
 }
 

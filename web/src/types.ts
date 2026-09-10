@@ -21,6 +21,18 @@ export interface ProjectSummary extends Project {
   mcp_url: string;
 }
 
+export interface MCPTokenStatus {
+  active: boolean;
+  created_at?: string;
+}
+
+export interface MCPTokenResult {
+  token: string;
+  mcp_url: string;
+  scope: string;
+  created_at: string;
+}
+
 export interface Mount {
   id: string;
   project_id: string;

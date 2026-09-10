@@ -1,4 +1,4 @@
-VERSION ?= 0.2.6
+VERSION ?= 0.3.0
 
 .PHONY: test vet web build build-luna
 

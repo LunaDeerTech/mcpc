@@ -432,6 +432,154 @@ func TestChatGPTCORSForOAuthAndMCP(t *testing.T) {
 	}
 }
 
+func TestMCPBearerTokenManagementAndRoute(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	project, err := server.store.CreateProject("Bearer API project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProject, err := server.store.CreateProject("Other API project")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unauthorized := httptest.NewRecorder()
+	server.Handler().ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+project.ID+"/mcp-token", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("token status without an admin session should be unauthorized: %d %s", unauthorized.Code, unauthorized.Body.String())
+	}
+
+	login := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(`{"password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(login, loginReq)
+	if login.Code != http.StatusOK || len(login.Result().Cookies()) == 0 {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var session struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &session); err != nil || session.CSRF == "" {
+		t.Fatalf("missing session csrf: %s", login.Body.String())
+	}
+	cookie := login.Result().Cookies()[0]
+	request := func(method, path, body string, csrf bool) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.AddCookie(cookie)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if csrf {
+			req.Header.Set(auth.CSRFHeader, session.CSRF)
+		}
+		server.Handler().ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	inactive := request(http.MethodGet, "/api/v1/projects/"+project.ID+"/mcp-token", "", false)
+	if inactive.Code != http.StatusOK || inactive.Header().Get("Cache-Control") != "no-store" || !strings.Contains(inactive.Body.String(), `"active":false`) {
+		t.Fatalf("inactive bearer token status: %d cache=%q body=%s", inactive.Code, inactive.Header().Get("Cache-Control"), inactive.Body.String())
+	}
+	missingCSRF := request(http.MethodPost, "/api/v1/projects/"+project.ID+"/mcp-token", "", false)
+	if missingCSRF.Code != http.StatusForbidden {
+		t.Fatalf("bearer token issuance without CSRF should be forbidden: %d %s", missingCSRF.Code, missingCSRF.Body.String())
+	}
+
+	issued := request(http.MethodPost, "/api/v1/projects/"+project.ID+"/mcp-token", "", true)
+	if issued.Code != http.StatusCreated || issued.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("issue bearer token: %d cache=%q body=%s", issued.Code, issued.Header().Get("Cache-Control"), issued.Body.String())
+	}
+	var first struct {
+		Token     string    `json:"token"`
+		MCPURL    string    `json:"mcp_url"`
+		Scope     string    `json:"scope"`
+		CreatedAt time.Time `json:"created_at"`
+	}
+	if err := json.Unmarshal(issued.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Token == "" || first.MCPURL != server.auth.ProjectResource(project.ID) || first.Scope != auth.ProjectMCPTokenScope() || first.CreatedAt.IsZero() {
+		t.Fatalf("unexpected bearer token issue response: %#v", first)
+	}
+	if strings.Contains(issued.Body.String(), store.HashSecret(first.Token)) {
+		t.Fatal("bearer token response must not expose the persisted hash")
+	}
+
+	active := request(http.MethodGet, "/api/v1/projects/"+project.ID+"/mcp-token", "", false)
+	if active.Code != http.StatusOK || !strings.Contains(active.Body.String(), `"active":true`) || strings.Contains(active.Body.String(), first.Token) {
+		t.Fatalf("active bearer token status must not reveal the token: %d %s", active.Code, active.Body.String())
+	}
+
+	initialize := func(projectID, token string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"test"}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp/"+projectID, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+token)
+		server.Handler().ServeHTTP(recorder, req)
+		return recorder
+	}
+	validMCP := initialize(project.ID, first.Token)
+	if validMCP.Code != http.StatusOK || !strings.Contains(validMCP.Body.String(), `"serverInfo"`) {
+		t.Fatalf("valid project bearer token should reach MCP initialize: %d %s", validMCP.Code, validMCP.Body.String())
+	}
+	listMounts := httptest.NewRecorder()
+	listMountsBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_mounts","arguments":{}}}`
+	listMountsReq := httptest.NewRequest(http.MethodPost, "/mcp/"+project.ID, strings.NewReader(listMountsBody))
+	listMountsReq.Header.Set("Content-Type", "application/json")
+	listMountsReq.Header.Set("Accept", "application/json, text/event-stream")
+	listMountsReq.Header.Set("Authorization", "Bearer "+first.Token)
+	server.Handler().ServeHTTP(listMounts, listMountsReq)
+	if listMounts.Code != http.StatusOK || !strings.Contains(listMounts.Body.String(), `"project_id":"`+project.ID+`"`) || !strings.Contains(listMounts.Body.String(), `"mounts":[]`) {
+		t.Fatalf("valid project bearer token should call list_mounts: %d %s", listMounts.Code, listMounts.Body.String())
+	}
+	wrongProject := initialize(otherProject.ID, first.Token)
+	if wrongProject.Code != http.StatusUnauthorized {
+		t.Fatalf("project bearer token must not cross project boundaries: %d %s", wrongProject.Code, wrongProject.Body.String())
+	}
+
+	rotated := request(http.MethodPost, "/api/v1/projects/"+project.ID+"/mcp-token", "", true)
+	if rotated.Code != http.StatusCreated {
+		t.Fatalf("rotate bearer token: %d %s", rotated.Code, rotated.Body.String())
+	}
+	var second struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rotated.Body.Bytes(), &second); err != nil || second.Token == "" || second.Token == first.Token {
+		t.Fatalf("unexpected rotated bearer token response: %s", rotated.Body.String())
+	}
+	oldMCP := initialize(project.ID, first.Token)
+	if oldMCP.Code != http.StatusUnauthorized {
+		t.Fatalf("rotated bearer token should reject the old credential: %d %s", oldMCP.Code, oldMCP.Body.String())
+	}
+	newMCP := initialize(project.ID, second.Token)
+	if newMCP.Code != http.StatusOK {
+		t.Fatalf("rotated bearer token should authenticate: %d %s", newMCP.Code, newMCP.Body.String())
+	}
+
+	revoked := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/mcp-token", "", true)
+	if revoked.Code != http.StatusOK || revoked.Header().Get("Cache-Control") != "no-store" || !strings.Contains(revoked.Body.String(), `"revoked":true`) {
+		t.Fatalf("revoke bearer token: %d cache=%q body=%s", revoked.Code, revoked.Header().Get("Cache-Control"), revoked.Body.String())
+	}
+	if afterRevoke := initialize(project.ID, second.Token); afterRevoke.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked bearer token should be rejected: %d %s", afterRevoke.Code, afterRevoke.Body.String())
+	}
+	if idempotent := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/mcp-token", "", true); idempotent.Code != http.StatusOK {
+		t.Fatalf("token revocation should be idempotent: %d %s", idempotent.Code, idempotent.Body.String())
+	}
+}
+
 func TestReadyzVersionAndOAuthAudit(t *testing.T) {
 	server, err := New(Config{
 		PublicURL:     "http://127.0.0.1:18180",

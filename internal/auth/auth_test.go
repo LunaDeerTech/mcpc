@@ -199,16 +199,8 @@ func TestCIMDClientCallbackAndCodeExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clientID := "https://chatgpt.com/oauth/client.json"
-	redirectURI := "https://chatgpt.com/connector_platform_oauth_redirect"
-	svc.cimdFetch = func(_ context.Context, requested string) (cimdFetchResult, error) {
-		return cimdFetchResult{metadata: clientMetadata{
-			ClientID: requested, ClientName: "ChatGPT CIMD",
-			RedirectURIs: []string{redirectURI}, GrantTypes: []string{"authorization_code", "refresh_token"},
-			ResponseTypes: []string{"code"}, TokenEndpointAuthMethod: "private_key_jwt",
-			TokenEndpointAuthMethodsSupported: []string{"none", "private_key_jwt"},
-		}, ttl: time.Minute}, nil
-	}
+	clientID := chatGPTClientID
+	redirectURI := chatGPTRedirectURI
 	verifier := strings.Repeat("c", 43)
 	sum := sha256.Sum256([]byte(verifier))
 	params := url.Values{
@@ -255,6 +247,33 @@ func TestCIMDClientCallbackAndCodeExchange(t *testing.T) {
 	svc.Token(token, tokenRequest)
 	if token.Code != http.StatusOK {
 		t.Fatalf("CIMD code exchange: %d %s", token.Code, token.Body.String())
+	}
+}
+
+func TestChatGPTPreRegisteredCIMDDoesNotRequireOutboundFetch(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(db, "https://mcpc.example.com", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetches := 0
+	svc.cimdFetch = func(context.Context, string) (cimdFetchResult, error) {
+		fetches++
+		return cimdFetchResult{}, errors.New("chatgpt.com is unreachable")
+	}
+	metadata, err := svc.loadCIMD(context.Background(), chatGPTClientID)
+	if err != nil {
+		t.Fatalf("pre-registered ChatGPT client should load without network: %v", err)
+	}
+	if fetches != 0 || metadata.ClientName != "ChatGPT" || metadata.TokenEndpointAuthMethod != "none" || len(metadata.RedirectURIs) != 1 || metadata.RedirectURIs[0] != chatGPTRedirectURI {
+		t.Fatalf("unexpected pre-registered ChatGPT metadata: fetches=%d metadata=%#v", fetches, metadata)
+	}
+	if _, ok := preRegisteredChatGPTMetadata("https://chatgpt.com/oauth/other-client.json"); ok {
+		t.Fatal("arbitrary ChatGPT client metadata URL was pre-registered")
 	}
 }
 

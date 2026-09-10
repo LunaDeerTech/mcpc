@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version="${MCPC_VERSION:-0.2.5}"
+version="${MCPC_VERSION:-0.2.6}"
 out="${MCPC_RELEASE_DIR:-dist/$version}"
 mkdir -p "$out/luna"
 # Terra embeds the compiled Vue console. Build it as part of the release

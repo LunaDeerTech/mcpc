@@ -13,7 +13,7 @@ COPY third_party/coder-websocket/websocket.go third_party/coder-websocket/websoc
 RUN go mod download
 COPY . .
 COPY --from=web /src/cmd/mcpc-terra/webdist ./cmd/mcpc-terra/webdist
-ARG MCPC_VERSION=0.2.5
+ARG MCPC_VERSION=0.2.6
 RUN mkdir -p /out/luna && \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${MCPC_VERSION}" -o /out/mcpc-terra ./cmd/mcpc-terra && \
     for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do \

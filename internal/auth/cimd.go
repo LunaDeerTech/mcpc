@@ -22,6 +22,15 @@ const (
 	cimdDefaultTTL     = 5 * time.Minute
 	cimdMaxTTL         = 10 * time.Minute
 	cimdCacheEntries   = 256
+
+	// ChatGPT's production public client is stable and its callback is fixed
+	// for authorization servers that return RFC 9207 issuer identification.
+	// Keep this exact client pre-registered so a Terra deployment that cannot
+	// make outbound requests to chatgpt.com can still complete the standard
+	// public-client + PKCE flow. Arbitrary ChatGPT URL prefixes are never
+	// trusted by this path.
+	chatGPTClientID    = "https://chatgpt.com/oauth/client.json"
+	chatGPTRedirectURI = "https://chatgpt.com/connector_platform_oauth_redirect"
 )
 
 type cimdCacheEntry struct {
@@ -37,6 +46,9 @@ type cimdFetchResult struct {
 func (a *Service) loadCIMD(ctx context.Context, clientID string) (clientMetadata, error) {
 	if _, err := parseCIMDURL(clientID); err != nil {
 		return clientMetadata{}, newOAuthError(http.StatusBadRequest, "invalid_client", "client_metadata_url_invalid", "invalid client metadata")
+	}
+	if metadata, ok := preRegisteredChatGPTMetadata(clientID); ok {
+		return metadata, nil
 	}
 
 	now := time.Now()
@@ -93,6 +105,21 @@ func (a *Service) loadCIMD(ctx context.Context, clientID string) (clientMetadata
 		a.clientMetadataMu.Unlock()
 	}
 	return result.metadata, nil
+}
+
+func preRegisteredChatGPTMetadata(clientID string) (clientMetadata, bool) {
+	if clientID != chatGPTClientID {
+		return clientMetadata{}, false
+	}
+	return clientMetadata{
+		ClientID:                          clientID,
+		ClientName:                        "ChatGPT",
+		RedirectURIs:                      []string{chatGPTRedirectURI},
+		GrantTypes:                        []string{"authorization_code", "refresh_token"},
+		ResponseTypes:                     []string{"code"},
+		TokenEndpointAuthMethod:           "none",
+		TokenEndpointAuthMethodsSupported: []string{"none", "private_key_jwt"},
+	}, true
 }
 
 func (a *Service) evictExpiredCIMDLocked(now time.Time) {

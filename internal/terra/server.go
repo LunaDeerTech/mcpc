@@ -41,7 +41,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.2.5"
+const defaultVersion = "0.2.6"
 
 type Config struct {
 	ListenAddr       string

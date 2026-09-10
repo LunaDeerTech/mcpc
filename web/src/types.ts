@@ -52,6 +52,35 @@ export interface Tunnel {
   status: "active" | "offline" | "expired" | "closed";
 }
 
+export type AuditCategory =
+  "business" | "handshake" | "discovery" | "notification" | "protocol";
+
+export interface AuditEvent {
+  id: string;
+  created_at: string;
+  project_id: string;
+  project_name: string;
+  mount_id?: string;
+  tool?: string;
+  method: string;
+  category: AuditCategory;
+  outcome: "ok" | "error";
+  code?: string;
+  duration_ms: number;
+  input_bytes: number;
+  output_bytes: number;
+  input_sha256?: string;
+  output_sha256?: string;
+}
+
+export interface AuditPage {
+  items: AuditEvent[];
+  page: number;
+  page_size: number;
+  total: number;
+  has_next: boolean;
+}
+
 export interface DirectoryEntry {
   name: string;
   directory: boolean;

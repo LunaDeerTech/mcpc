@@ -3,8 +3,10 @@ package terra
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -29,6 +31,7 @@ import (
 	"github.com/LunaDeerTech/mcpc/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -220,6 +223,7 @@ func (s *Server) routes() http.Handler {
 		api.Post("/projects/{project_id}/mounts/{mount_id}/delete", s.deleteMount)
 		api.Get("/projects/{project_id}/tunnels", s.listProjectTunnels)
 		api.Delete("/projects/{project_id}/tunnels/{tunnel_id}", s.closeProjectTunnel)
+		api.Get("/audit", s.listAudit)
 	})
 
 	r.With(s.auth.RequireSession).Get("/", s.frontendPage)
@@ -227,6 +231,7 @@ func (s *Server) routes() http.Handler {
 	r.With(s.auth.RequireSession).Get("/lunas/{luna_id}", s.frontendPage)
 	r.With(s.auth.RequireSession).Get("/projects", s.frontendPage)
 	r.With(s.auth.RequireSession).Get("/projects/{project_id}", s.frontendPage)
+	r.With(s.auth.RequireSession).Get("/audit", s.frontendPage)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		// Keep unknown API/protocol paths as API errors instead of serving the
 		// SPA index, which makes client-side failures much easier to diagnose.
@@ -462,7 +467,144 @@ func (s *Server) newMCPServer(r *http.Request) *mcp.Server {
 		Title:       "Mounted file",
 		Description: "Read a file from an authorized MCPC mount.",
 	}, s.resourceReadHandler(projectID, claims))
+	server.AddReceivingMiddleware(s.auditMCPMiddleware(projectID))
 	return server
+}
+
+const (
+	auditCategoryBusiness     = "business"
+	auditCategoryHandshake    = "handshake"
+	auditCategoryDiscovery    = "discovery"
+	auditCategoryNotification = "notification"
+	auditCategoryProtocol     = "protocol"
+)
+
+func auditCategory(method string) string {
+	switch {
+	case method == "tools/call" || method == "resources/read":
+		return auditCategoryBusiness
+	case method == "initialize":
+		return auditCategoryHandshake
+	case method == "tools/list" || method == "resources/list" || method == "resources/templates/list" || method == "prompts/list":
+		return auditCategoryDiscovery
+	case strings.HasPrefix(method, "notifications/"):
+		return auditCategoryNotification
+	default:
+		return auditCategoryProtocol
+	}
+}
+
+func validAuditCategory(category string) bool {
+	switch category {
+	case auditCategoryBusiness, auditCategoryHandshake, auditCategoryDiscovery, auditCategoryNotification, auditCategoryProtocol:
+		return true
+	default:
+		return false
+	}
+}
+
+func auditJSONSummary(value any) (int64, string) {
+	if value == nil {
+		return 0, ""
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return 0, ""
+	}
+	digest := sha256.Sum256(raw)
+	return int64(len(raw)), hex.EncodeToString(digest[:])
+}
+
+func auditMCPIdentity(method string, req mcp.Request) (tool, mountID string) {
+	switch method {
+	case "tools/call":
+		request, ok := req.(*mcp.CallToolRequest)
+		if !ok || request.Params == nil {
+			return "", ""
+		}
+		tool = request.Params.Name
+		var args struct {
+			MountID string `json:"mount_id"`
+		}
+		if len(request.Params.Arguments) != 0 {
+			_ = json.Unmarshal(request.Params.Arguments, &args)
+		}
+		return tool, args.MountID
+	case "resources/read":
+		request, ok := req.(*mcp.ReadResourceRequest)
+		if !ok || request.Params == nil {
+			return "", ""
+		}
+		return "mounted-file", resourceMountID(request.Params.URI)
+	default:
+		return "", ""
+	}
+}
+
+func resourceMountID(rawURI string) string {
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Scheme != "mcpc" || u.Host != "mount" {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	if len(parts) < 2 || parts[0] == "" {
+		return ""
+	}
+	mountID, err := url.PathUnescape(parts[0])
+	if err != nil {
+		return ""
+	}
+	return mountID
+}
+
+func (s *Server) auditMCPMiddleware(projectID string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			started := time.Now()
+			var input any
+			if req != nil {
+				input = req.GetParams()
+			}
+			inputBytes, inputSHA256 := auditJSONSummary(input)
+			tool, mountID := auditMCPIdentity(method, req)
+
+			result, callErr := next(ctx, method, req)
+			outputBytes, outputSHA256 := auditJSONSummary(result)
+			outcome, code := "ok", ""
+			if callErr != nil {
+				outcome = "error"
+				var coded codedError
+				if errors.As(callErr, &coded) {
+					code = coded.code
+				} else {
+					var protocolErr *jsonrpc.Error
+					if errors.As(callErr, &protocolErr) {
+						code = strconv.FormatInt(protocolErr.Code, 10)
+					} else {
+						code = "MCP_ERROR"
+					}
+				}
+			} else if toolResult, ok := result.(*mcp.CallToolResult); ok && toolResult.IsError {
+				outcome = "error"
+				code = "TOOL_ERROR"
+			}
+			_ = s.store.RecordMCPEvent(store.AuditRecord{
+				ProjectID:    projectID,
+				MountID:      mountID,
+				Tool:         tool,
+				Method:       method,
+				Category:     auditCategory(method),
+				Outcome:      outcome,
+				Code:         code,
+				Duration:     time.Since(started),
+				InputBytes:   inputBytes,
+				OutputBytes:  outputBytes,
+				InputSHA256:  inputSHA256,
+				OutputSHA256: outputSHA256,
+			})
+			return result, callErr
+		}
+	}
 }
 
 type toolFunc[In any] func(context.Context, *auth.Claims, string, In) (any, error)
@@ -492,7 +634,6 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 		return nil, err
 	}
 	request := protocol.Request{ProjectID: projectID, MountID: mount.ID, MountPath: mount.Path, Permissions: map[string]bool{"read": mount.CanRead, "write": mount.CanWrite, "execute": mount.CanExec, "http_fetch": mount.CanHTTP, "tunnel": mount.CanTunnel}, Payload: raw}
-	started := time.Now()
 	callCtx := ctx
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -500,7 +641,6 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 		defer cancel()
 	}
 	response, dispatchErr := s.broker.Dispatch(callCtx, mount.LunaID, operation, request)
-	duration := time.Since(started)
 	if dispatchErr != nil {
 		code := "UNKNOWN_OUTCOME"
 		if errors.Is(dispatchErr, agent.ErrOffline) {
@@ -508,7 +648,6 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 		} else if errors.Is(dispatchErr, context.DeadlineExceeded) {
 			code = "TIMEOUT"
 		}
-		_ = s.store.RecordAudit(projectID, mount.ID, operation, "error", code, duration, 0)
 		return nil, codedError{code, dispatchErr.Error()}
 	}
 	if !response.OK {
@@ -516,7 +655,6 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 		if code == "" {
 			code = "OPERATION_FAILED"
 		}
-		_ = s.store.RecordAudit(projectID, mount.ID, operation, "error", code, duration, int64(len(response.Payload)))
 		return nil, codedError{code, response.Message}
 	}
 	var out any
@@ -525,7 +663,6 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 			return nil, err
 		}
 	}
-	_ = s.store.RecordAudit(projectID, mount.ID, operation, "ok", "", duration, int64(len(response.Payload)))
 	return out, nil
 }
 
@@ -1105,6 +1242,47 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	auth.JSON(w, http.StatusOK, projects)
+}
+
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	page, pageErr := auditQueryInt(query.Get("page"), 1)
+	if pageErr != nil {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "page must be a positive integer"})
+		return
+	}
+	pageSize, pageSizeErr := auditQueryInt(query.Get("page_size"), 50)
+	if pageSizeErr != nil || pageSize < 1 || pageSize > 100 {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "page_size must be between 1 and 100"})
+		return
+	}
+	category := strings.TrimSpace(query.Get("category"))
+	if category != "" && !validAuditCategory(category) {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid audit category"})
+		return
+	}
+	pageData, err := s.store.ListAuditEvents(store.AuditQuery{
+		ProjectID: strings.TrimSpace(query.Get("project_id")),
+		Category:  category,
+		Page:      page,
+		PageSize:  pageSize,
+	})
+	if err != nil {
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, pageData)
+}
+
+func auditQueryInt(raw string, fallback int) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return 0, errors.New("invalid positive integer")
+	}
+	return value, nil
 }
 
 func (s *Server) overview(w http.ResponseWriter, _ *http.Request) {

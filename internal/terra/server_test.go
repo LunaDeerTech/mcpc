@@ -109,6 +109,78 @@ func TestEmbeddedFrontendAndOverview(t *testing.T) {
 	var _ fs.FS = web
 }
 
+func TestAuditAPIFiltersAndPaginates(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	first, err := server.store.CreateProject("Audit API First")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := server.store.CreateProject("Audit API Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []store.AuditRecord{
+		{ProjectID: first.ID, Tool: "list_mounts", Method: "tools/call", Category: "business", Outcome: "ok"},
+		{ProjectID: first.ID, Method: "initialize", Category: "handshake", Outcome: "ok"},
+		{ProjectID: second.ID, Tool: "read_file", Method: "tools/call", Category: "business", Outcome: "error", Code: "LUNA_OFFLINE"},
+	} {
+		if err := server.store.RecordMCPEvent(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	login := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(`{"password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(login, loginReq)
+	if login.Code != http.StatusOK || len(login.Result().Cookies()) != 1 {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	cookie := login.Result().Cookies()[0]
+	request := func(path string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie)
+		server.Handler().ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	filtered := request("/api/v1/audit?project_id=" + url.QueryEscape(first.ID) + "&category=business&page=1&page_size=1")
+	if filtered.Code != http.StatusOK {
+		t.Fatalf("filtered audit API: %d %s", filtered.Code, filtered.Body.String())
+	}
+	var page store.AuditPage
+	if err := json.Unmarshal(filtered.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || page.Page != 1 || page.PageSize != 1 || page.HasNext || page.Items[0].ProjectName != first.Name {
+		t.Fatalf("filtered audit page mismatch: %#v", page)
+	}
+
+	empty := request("/api/v1/audit?project_id=does-not-exist")
+	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), `"items":[]`) {
+		t.Fatalf("empty audit result must serialize items as []: %d %s", empty.Code, empty.Body.String())
+	}
+	invalid := request("/api/v1/audit?category=not-a-category")
+	if invalid.Code != http.StatusBadRequest {
+		t.Fatalf("invalid category should be rejected: %d %s", invalid.Code, invalid.Body.String())
+	}
+	unauthorized := httptest.NewRecorder()
+	server.Handler().ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("audit API should require a session: %d %s", unauthorized.Code, unauthorized.Body.String())
+	}
+}
+
 func TestResourceSummariesNormalizeAddressesAndZeroTimes(t *testing.T) {
 	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
 	server, err := New(Config{
@@ -656,6 +728,123 @@ func TestMCPListMountsIncludesMetadataAndDeviceIdentity(t *testing.T) {
 	sourceInfo, ok := byPath["/data/proj-src"]
 	if !ok || sourceInfo.mountID != second.ID || sourceInfo.displayName != "workspace" || sourceInfo.description != "源代码目录" || sourceInfo.lunaID != secondLuna.Luna.ID || sourceInfo.lunaName != "Source Desk" {
 		t.Fatalf("source MCP mount lost metadata or device identity: %#v", sourceInfo)
+	}
+}
+
+func TestMCPAuditMiddlewareRecordsProtocolCategories(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	project, err := server.store.CreateProject("MCP audit project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := &auth.Claims{ClientID: "audit-test", Resource: server.auth.ProjectResource(project.ID), Scopes: map[string]bool{"files.read": true}}
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "audit-test-server", Version: "test"}, nil)
+	addProjectTools(server, mcpServer, project.ID, claims)
+	mcp.AddTool(mcpServer, &mcp.Tool{Name: "audit_tool_error"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "tool failed"}}}, nil, nil
+	})
+	mcpServer.AddResource(&mcp.Resource{Name: "audit-static", URI: "test://audit-static"}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "static"}}}, nil
+	})
+	mcpServer.AddResourceTemplate(&mcp.ResourceTemplate{Name: "mounted-file", URITemplate: "mcpc://mount/{mount_id}/{relative_path}"}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "mounted"}}}, nil
+	})
+	mcpServer.AddReceivingMiddleware(server.auditMCPMiddleware(project.ID))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := mcpServer.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "audit-test-client", Version: "test"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	if _, err := clientSession.ListTools(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientSession.ListResources(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientSession.ListResourceTemplates(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "list_mounts", Arguments: map[string]any{}})
+	if err != nil || result == nil || result.IsError {
+		t.Fatalf("successful tool call was not successful: result=%#v err=%v", result, err)
+	}
+	errorResult, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "audit_tool_error", Arguments: map[string]any{"secret": "not persisted"}})
+	if err != nil || errorResult == nil || !errorResult.IsError {
+		t.Fatalf("tool error was not returned as a tool error: result=%#v err=%v", errorResult, err)
+	}
+	_, _ = clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "missing_tool", Arguments: map[string]any{}})
+	if _, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: "mcpc://mount/test-mount/file.txt"}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := server.store.ListAuditEvents(store.AuditQuery{ProjectID: project.ID, Page: 1, PageSize: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 9 || len(page.Items) != 9 {
+		t.Fatalf("expected one audit event per MCP request, got %d: %#v", page.Total, page.Items)
+	}
+	counts := map[string]int{}
+	for _, event := range page.Items {
+		counts[event.Method]++
+	}
+	wantCounts := map[string]int{
+		"initialize":                1,
+		"notifications/initialized": 1,
+		"tools/list":                1,
+		"resources/list":            1,
+		"resources/templates/list":  1,
+		"tools/call":                3,
+		"resources/read":            1,
+	}
+	for method, want := range wantCounts {
+		if counts[method] != want {
+			t.Fatalf("unexpected audit count for %s: got %d want %d; all=%#v", method, counts[method], want, counts)
+		}
+	}
+	var sawToolError, sawProtocolError, sawResource bool
+	for _, event := range page.Items {
+		if event.Method == "tools/call" && event.Tool == "audit_tool_error" {
+			if event.Outcome != "error" || event.Code != "TOOL_ERROR" {
+				t.Fatalf("tool error audit metadata is wrong: %#v", event)
+			}
+			sawToolError = true
+		}
+		if event.Method == "tools/call" && event.Tool == "missing_tool" {
+			if event.Outcome != "error" {
+				t.Fatalf("protocol error audit metadata is wrong: %#v", event)
+			}
+			sawProtocolError = true
+		}
+		if event.Method == "resources/read" {
+			if event.Category != "business" || event.Tool != "mounted-file" || event.MountID != "test-mount" || event.InputSHA256 == "" || event.OutputSHA256 == "" {
+				t.Fatalf("resource audit metadata is wrong: %#v", event)
+			}
+			sawResource = true
+		}
+	}
+	if !sawToolError || !sawProtocolError || !sawResource {
+		t.Fatalf("missing expected error/resource audit events: tool=%t protocol=%t resource=%t", sawToolError, sawProtocolError, sawResource)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEnrollmentMountAndBackup(t *testing.T) {
@@ -139,6 +140,19 @@ CREATE TABLE project_mounts (
 INSERT INTO project_mounts(id, project_id, luna_id, path) VALUES
   ('legacy-runtime', 'legacy-project', 'legacy-luna', '/data/runtime'),
   ('legacy-root', 'legacy-project', 'legacy-luna', '/');
+CREATE TABLE audit_events (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  mount_id TEXT NOT NULL DEFAULT '',
+  tool TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  code TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO audit_events(id, created_at, project_id, mount_id, tool, outcome, code, duration_ms, bytes)
+VALUES('legacy-audit', '2026-09-09T00:00:00Z', 'legacy-project', 'legacy-runtime', 'read_file', 'ok', '', 12, 34);
 `)
 	if err != nil {
 		db.Close()
@@ -175,6 +189,124 @@ INSERT INTO project_mounts(id, project_id, luna_id, path) VALUES
 	}
 	if migrationCount != 1 {
 		t.Fatalf("expected mount metadata migration marker, got %d", migrationCount)
+	}
+	var auditMigrationCount int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version=4`).Scan(&auditMigrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditMigrationCount != 1 {
+		t.Fatalf("expected audit migration marker, got %d", auditMigrationCount)
+	}
+	auditPage, err := s.ListAuditEvents(AuditQuery{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditPage.Total != 1 || len(auditPage.Items) != 1 {
+		t.Fatalf("legacy audit row was not preserved: %#v", auditPage)
+	}
+	audit := auditPage.Items[0]
+	if audit.Method != "tools/call" || audit.Category != "business" || audit.OutputBytes != 34 || audit.InputBytes != 0 || audit.ProjectName != "Legacy Project" {
+		t.Fatalf("legacy audit row was not backfilled compatibly: %#v", audit)
+	}
+}
+
+func TestAuditEventsRetentionAndPagination(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	first, err := s.CreateProject("First Audit Project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.CreateProject("Second Audit Project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMCPEvent(AuditRecord{
+		ProjectID: first.ID, Tool: "list_mounts", Method: "tools/call", Category: "business",
+		Outcome: "ok", InputBytes: 15, OutputBytes: 42, InputSHA256: "input-hash", OutputSHA256: "output-hash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMCPEvent(AuditRecord{
+		ProjectID: first.ID, Method: "initialize", Category: "handshake", Outcome: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMCPEvent(AuditRecord{
+		ProjectID: second.ID, Tool: "read_file", Method: "tools/call", Category: "business",
+		Outcome: "error", Code: "LUNA_OFFLINE", Duration: 1500 * time.Millisecond,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMCPEvent(AuditRecord{
+		ProjectID: second.ID, Method: "notifications/initialized", Category: "notification", Outcome: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pageOne, err := s.ListAuditEvents(AuditQuery{Page: 1, PageSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageOne.Total != 4 || len(pageOne.Items) != 2 || !pageOne.HasNext || pageOne.Page != 1 || pageOne.PageSize != 2 {
+		t.Fatalf("unexpected first audit page: %#v", pageOne)
+	}
+	pageTwo, err := s.ListAuditEvents(AuditQuery{Page: 2, PageSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageTwo.Total != 4 || len(pageTwo.Items) != 2 || pageTwo.HasNext {
+		t.Fatalf("unexpected second audit page: %#v", pageTwo)
+	}
+	filtered, err := s.ListAuditEvents(AuditQuery{ProjectID: first.ID, Category: "business", Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filtered.Total != 1 || len(filtered.Items) != 1 {
+		t.Fatalf("project/category filter mismatch: %#v", filtered)
+	}
+	event := filtered.Items[0]
+	if event.ProjectName != first.Name || event.InputBytes != 15 || event.OutputBytes != 42 || event.InputSHA256 != "input-hash" || event.OutputSHA256 != "output-hash" {
+		t.Fatalf("audit summary fields were not persisted: %#v", event)
+	}
+	if event.DurationMS != 0 {
+		t.Fatalf("unexpected duration for zero duration event: %#v", event)
+	}
+	missing, err := s.ListAuditEvents(AuditQuery{ProjectID: "missing-project", Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing.Items == nil || missing.Total != 0 || missing.HasNext {
+		t.Fatalf("empty audit page should contain [] and no next page: %#v", missing)
+	}
+
+	if _, err := s.DB().Exec(`UPDATE audit_events SET created_at=? WHERE project_id=? AND category=?`, time.Now().UTC().Add(-31*24*time.Hour).Format(time.RFC3339Nano), first.ID, "handshake"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PruneAuditEvents(time.Now().UTC().Add(-30 * 24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := s.ListAuditEvents(AuditQuery{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained.Total != 3 {
+		t.Fatalf("retention cleanup removed the wrong rows: %#v", retained)
+	}
+
+	if err := s.DeleteProject(second.ID); err != nil {
+		t.Fatal(err)
+	}
+	deletedProject, err := s.ListAuditEvents(AuditQuery{ProjectID: second.ID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deletedProject.Total != 2 || deletedProject.Items[0].ProjectName != "已删除项目" {
+		t.Fatalf("deleted project should remain visible in audit history: %#v", deletedProject)
 	}
 }
 

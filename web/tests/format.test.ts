@@ -6,6 +6,10 @@ import {
   initialPermissions,
   hasPermission,
   absolutePath,
+  auditCategory,
+  auditOutcome,
+  duration,
+  fileSize,
   mountAliasFromPath,
 } from "../src/format";
 
@@ -58,5 +62,12 @@ describe("display contracts", () => {
     expect(mountAliasFromPath("/data/proj-src/")).toBe("proj-src");
     expect(mountAliasFromPath("/")).toBe("root");
     expect(mountAliasFromPath("")).toBe("");
+  });
+
+  it("formats audit summaries without exposing payloads", () => {
+    expect(fileSize(1536)).toBe("1.5 KB");
+    expect(duration(1250)).toBe("1.25 s");
+    expect(auditCategory("discovery")).toBe("能力发现");
+    expect(auditOutcome("error")).toEqual({ label: "失败", tone: "danger" });
   });
 });

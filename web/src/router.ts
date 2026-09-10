@@ -5,6 +5,7 @@ import LoginPage from "./pages/LoginPage.vue";
 import LunaDetailPage from "./pages/LunaDetailPage.vue";
 import LunaListPage from "./pages/LunaListPage.vue";
 import OAuthConsentPage from "./pages/OAuthConsentPage.vue";
+import AuditPage from "./pages/AuditPage.vue";
 import ProjectDetailPage from "./pages/ProjectDetailPage.vue";
 import ProjectListPage from "./pages/ProjectListPage.vue";
 
@@ -41,6 +42,7 @@ const router = createRouter({
           component: ProjectDetailPage,
           meta: { title: "项目详情" },
         },
+        { path: "audit", component: AuditPage, meta: { title: "审计" } },
         {
           path: ":pathMatch(.*)*",
           component: () => import("./pages/NotFoundPage.vue"),

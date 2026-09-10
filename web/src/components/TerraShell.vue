@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  ClipboardList,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -24,6 +25,7 @@ const items = [
   { to: "/", label: "概览", icon: LayoutDashboard },
   { to: "/lunas", label: "Luna", icon: Monitor },
   { to: "/projects", label: "项目", icon: Network },
+  { to: "/audit", label: "审计", icon: ClipboardList },
 ];
 const active = (to: string) =>
   to === "/" ? route.path === "/" : route.path.startsWith(to);

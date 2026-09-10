@@ -56,8 +56,44 @@ export function fileSize(value?: number): string {
   if (value < 1048576) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1048576).toFixed(1)} MB`;
 }
+
+export function duration(value?: number): string {
+  if (value === undefined) return "—";
+  if (value < 1000) return `${value} ms`;
+  return `${(value / 1000).toFixed(value >= 10000 ? 1 : 2)} s`;
+}
+
+export function auditCategory(value: string): string {
+  return (
+    (
+      {
+        business: "业务调用",
+        handshake: "握手",
+        discovery: "能力发现",
+        notification: "通知",
+        protocol: "其他协议",
+      } as Record<string, string>
+    )[value] || "其他协议"
+  );
+}
+
+export function auditOutcome(value: string): {
+  label: string;
+  tone: "success" | "danger" | "neutral";
+} {
+  return value === "ok"
+    ? { label: "成功", tone: "success" }
+    : { label: "失败", tone: "danger" };
+}
+
 export function initialPermissions() {
-  return { read: true, write: false, execute: false, http_fetch: false, tunnel: false };
+  return {
+    read: true,
+    write: false,
+    execute: false,
+    http_fetch: false,
+    tunnel: false,
+  };
 }
 export function hasPermission(value: {
   read: boolean;
@@ -66,7 +102,13 @@ export function hasPermission(value: {
   http_fetch: boolean;
   tunnel: boolean;
 }) {
-  return value.read || value.write || value.execute || value.http_fetch || value.tunnel;
+  return (
+    value.read ||
+    value.write ||
+    value.execute ||
+    value.http_fetch ||
+    value.tunnel
+  );
 }
 export function absolutePath(value: string, os?: string) {
   return os === "windows"

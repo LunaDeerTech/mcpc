@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,10 +20,17 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db             *sql.DB
+	auditPruneMu   sync.Mutex
+	lastAuditPrune time.Time
 }
 
 var ErrLunaHasMounts = errors.New("luna has project mounts")
+
+const (
+	auditRetention     = 30 * 24 * time.Hour
+	auditPruneInterval = time.Minute
+)
 
 type Luna struct {
 	ID        string    `json:"id"`
@@ -108,6 +116,9 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// Retention cleanup is best-effort. An old audit row must never prevent
+	// Terra from starting, especially when the database is otherwise healthy.
+	_ = s.PruneAuditEvents(time.Now().UTC().Add(-auditRetention))
 	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
 		// The database and SQLite WAL/SHM sidecars contain session and OAuth
 		// token hashes. Keep all of them private when the host's umask is more
@@ -244,7 +255,64 @@ CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DES
 	if err := s.migrateMountMetadata(); err != nil {
 		return err
 	}
-	return s.migrateTunnelPermission()
+	if err := s.migrateTunnelPermission(); err != nil {
+		return err
+	}
+	return s.migrateAuditEvents()
+}
+
+func (s *Store) migrateAuditEvents() error {
+	rows, err := s.db.Query(`PRAGMA table_info(audit_events)`)
+	if err != nil {
+		return err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for name, definition := range map[string]string{
+		"method":        `TEXT NOT NULL DEFAULT 'tools/call'`,
+		"category":      `TEXT NOT NULL DEFAULT 'business'`,
+		"input_bytes":   `INTEGER NOT NULL DEFAULT 0`,
+		"input_sha256":  `TEXT NOT NULL DEFAULT ''`,
+		"output_sha256": `TEXT NOT NULL DEFAULT ''`,
+	} {
+		if columns[name] {
+			continue
+		}
+		if _, err := s.db.Exec(`ALTER TABLE audit_events ADD COLUMN ` + name + ` ` + definition); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE audit_events SET method='tools/call' WHERE method='' OR method IS NULL`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE audit_events SET category='business' WHERE category='' OR category IS NULL`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS audit_events_project_created_idx ON audit_events(project_id, created_at DESC)`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS audit_events_category_created_idx ON audit_events(category, created_at DESC)`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(4,?)`, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func (s *Store) migrateTunnelPermission() error {
@@ -726,9 +794,172 @@ func (s *Store) DeleteMount(id string) error {
 	return err
 }
 
-func (s *Store) RecordAudit(projectID, mountID, tool, outcome, code string, duration time.Duration, bytes int64) error {
-	_, err := s.db.Exec(`INSERT INTO audit_events(id,created_at,project_id,mount_id,tool,outcome,code,duration_ms,bytes) VALUES(?,?,?,?,?,?,?,?,?)`, uuid.NewString(), time.Now().UTC().Format(time.RFC3339Nano), projectID, mountID, tool, outcome, code, duration.Milliseconds(), bytes)
+type AuditEvent struct {
+	ID           string    `json:"id"`
+	CreatedAt    time.Time `json:"created_at"`
+	ProjectID    string    `json:"project_id"`
+	ProjectName  string    `json:"project_name"`
+	MountID      string    `json:"mount_id,omitempty"`
+	Tool         string    `json:"tool,omitempty"`
+	Method       string    `json:"method"`
+	Category     string    `json:"category"`
+	Outcome      string    `json:"outcome"`
+	Code         string    `json:"code,omitempty"`
+	DurationMS   int64     `json:"duration_ms"`
+	InputBytes   int64     `json:"input_bytes"`
+	OutputBytes  int64     `json:"output_bytes"`
+	InputSHA256  string    `json:"input_sha256,omitempty"`
+	OutputSHA256 string    `json:"output_sha256,omitempty"`
+}
+
+type AuditRecord struct {
+	ProjectID    string
+	MountID      string
+	Tool         string
+	Method       string
+	Category     string
+	Outcome      string
+	Code         string
+	Duration     time.Duration
+	InputBytes   int64
+	OutputBytes  int64
+	InputSHA256  string
+	OutputSHA256 string
+}
+
+type AuditQuery struct {
+	ProjectID string
+	Category  string
+	Page      int
+	PageSize  int
+}
+
+type AuditPage struct {
+	Items    []AuditEvent `json:"items"`
+	Page     int          `json:"page"`
+	PageSize int          `json:"page_size"`
+	Total    int          `json:"total"`
+	HasNext  bool         `json:"has_next"`
+}
+
+func (s *Store) RecordMCPEvent(record AuditRecord) error {
+	now := time.Now().UTC()
+	_, err := s.db.Exec(`
+INSERT INTO audit_events(
+  id,created_at,project_id,mount_id,tool,method,category,outcome,code,
+  duration_ms,bytes,input_bytes,input_sha256,output_sha256
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		uuid.NewString(), now.Format(time.RFC3339Nano), record.ProjectID, record.MountID,
+		record.Tool, record.Method, record.Category, record.Outcome, record.Code,
+		record.Duration.Milliseconds(), record.OutputBytes, record.InputBytes,
+		record.InputSHA256, record.OutputSHA256,
+	)
+	if err != nil {
+		return err
+	}
+	s.pruneAuditIfDue(now)
+	return nil
+}
+
+func (s *Store) pruneAuditIfDue(now time.Time) {
+	s.auditPruneMu.Lock()
+	if !s.lastAuditPrune.IsZero() && now.Sub(s.lastAuditPrune) < auditPruneInterval {
+		s.auditPruneMu.Unlock()
+		return
+	}
+	s.lastAuditPrune = now
+	s.auditPruneMu.Unlock()
+	_ = s.PruneAuditEvents(now.Add(-auditRetention))
+}
+
+func (s *Store) PruneAuditEvents(before time.Time) error {
+	_, err := s.db.Exec(`DELETE FROM audit_events WHERE created_at < ?`, before.UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+func (s *Store) ListAuditEvents(query AuditQuery) (AuditPage, error) {
+	if query.Page < 1 {
+		query.Page = 1
+	}
+	if query.PageSize < 1 {
+		query.PageSize = 50
+	}
+	if query.PageSize > 100 {
+		query.PageSize = 100
+	}
+
+	where := []string{"1=1"}
+	args := make([]any, 0, 2)
+	if query.ProjectID != "" {
+		where = append(where, "e.project_id=?")
+		args = append(args, query.ProjectID)
+	}
+	if query.Category != "" {
+		where = append(where, "e.category=?")
+		args = append(args, query.Category)
+	}
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM audit_events e WHERE `+whereSQL, args...).Scan(&total); err != nil {
+		return AuditPage{}, err
+	}
+
+	offset := (query.Page - 1) * query.PageSize
+	rows, err := s.db.Query(`
+SELECT e.id,e.created_at,e.project_id,
+       CASE WHEN e.project_id='' THEN '' WHEN p.id IS NULL THEN '已删除项目' ELSE p.name END,
+       e.mount_id,e.tool,e.method,e.category,e.outcome,e.code,e.duration_ms,
+       e.input_bytes,e.bytes,e.input_sha256,e.output_sha256
+FROM audit_events e
+LEFT JOIN projects p ON p.id=e.project_id
+WHERE `+whereSQL+`
+ORDER BY e.created_at DESC,e.id DESC
+LIMIT ? OFFSET ?`, append(args, query.PageSize, offset)...)
+	if err != nil {
+		return AuditPage{}, err
+	}
+	defer rows.Close()
+
+	items := make([]AuditEvent, 0)
+	for rows.Next() {
+		var event AuditEvent
+		var created string
+		if err := rows.Scan(
+			&event.ID, &created, &event.ProjectID, &event.ProjectName,
+			&event.MountID, &event.Tool, &event.Method, &event.Category,
+			&event.Outcome, &event.Code, &event.DurationMS, &event.InputBytes,
+			&event.OutputBytes, &event.InputSHA256, &event.OutputSHA256,
+		); err != nil {
+			return AuditPage{}, err
+		}
+		event.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		items = append(items, event)
+	}
+	if err := rows.Err(); err != nil {
+		return AuditPage{}, err
+	}
+	return AuditPage{
+		Items:    items,
+		Page:     query.Page,
+		PageSize: query.PageSize,
+		Total:    total,
+		HasNext:  offset+len(items) < total,
+	}, nil
+}
+
+func (s *Store) RecordAudit(projectID, mountID, tool, outcome, code string, duration time.Duration, bytes int64) error {
+	return s.RecordMCPEvent(AuditRecord{
+		ProjectID:   projectID,
+		MountID:     mountID,
+		Tool:        tool,
+		Method:      "tools/call",
+		Category:    "business",
+		Outcome:     outcome,
+		Code:        code,
+		Duration:    duration,
+		OutputBytes: bytes,
+	})
 }
 
 func (s *Store) Backup(output string) error {

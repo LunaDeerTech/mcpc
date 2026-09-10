@@ -2,6 +2,8 @@ import { ref } from "vue";
 export const connection = ref<"online" | "offline" | "checking">("checking");
 import type {
   DirectoryResult,
+  AuditCategory,
+  AuditPage,
   EnrollmentResult,
   Luna,
   Mount,
@@ -179,8 +181,30 @@ export const deleteMount = (projectId: string, mountId: string) =>
 export const listTunnels = (projectId: string) =>
   api<Tunnel[]>(`/api/v1/projects/${projectId}/tunnels`);
 export const closeTunnel = (projectId: string, tunnelId: string) =>
-  api<{ closed: boolean }>(`/api/v1/projects/${projectId}/tunnels/${tunnelId}`, {
-    method: "DELETE",
-  });
+  api<{ closed: boolean }>(
+    `/api/v1/projects/${projectId}/tunnels/${tunnelId}`,
+    {
+      method: "DELETE",
+    },
+  );
+
+export function listAuditEvents(
+  filters: {
+    projectId?: string;
+    category?: AuditCategory;
+    page?: number;
+    pageSize?: number;
+  } = {},
+) {
+  const params = new URLSearchParams();
+  if (filters.projectId) params.set("project_id", filters.projectId);
+  if (filters.category) params.set("category", filters.category);
+  if (filters.page && filters.page > 1)
+    params.set("page", String(filters.page));
+  if (filters.pageSize && filters.pageSize !== 50)
+    params.set("page_size", String(filters.pageSize));
+  const query = params.toString();
+  return api<AuditPage>(`/api/v1/audit${query ? `?${query}` : ""}`);
+}
 
 export const loadOverview = () => api<Overview>("/api/v1/overview");

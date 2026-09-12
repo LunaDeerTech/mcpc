@@ -15,7 +15,7 @@ import AppSelect from "../components/AppSelect.vue";
 import AppModal from "../components/AppModal.vue";
 import NameForm from "../components/NameForm.vue";
 import EnrollmentModal from "../components/EnrollmentModal.vue";
-import ValueField from "../components/ValueField.vue";
+import InlineCopyValue from "../components/InlineCopyValue.vue";
 const {
   data: lunas,
   loading,
@@ -142,7 +142,7 @@ async function submit() {
                       class="table-primary"
                       :to="`/lunas/${luna.id}`"
                       >{{ luna.name }}</RouterLink
-                    ><ValueField :value="luna.id" label="ID" compact />
+                    ><InlineCopyValue :value="luna.id" />
                   </div>
                 </div>
               </td>

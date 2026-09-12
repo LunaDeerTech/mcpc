@@ -25,7 +25,7 @@ import PageHeader from "../components/PageHeader.vue";
 import RefreshButton from "../components/RefreshButton.vue";
 import LoadState from "../components/LoadState.vue";
 import StatusBadge from "../components/StatusBadge.vue";
-import ValueField from "../components/ValueField.vue";
+import InlineCopyValue from "../components/InlineCopyValue.vue";
 import DirectoryContents from "../components/DirectoryContents.vue";
 import AppModal from "../components/AppModal.vue";
 import NameForm from "../components/NameForm.vue";
@@ -159,7 +159,7 @@ async function action(kind: "rotate" | "revoke") {
       ><template v-if="luna" #status
         ><StatusBadge v-bind="lunaStatus(luna)" /></template
       ><template v-if="luna" #subtitle
-        ><ValueField :value="luna.id" label="ID" compact /></template
+        ><InlineCopyValue :value="luna.id" /></template
       ><RefreshButton :loading="loading" @click="refresh()" />
       <details
         v-if="luna"

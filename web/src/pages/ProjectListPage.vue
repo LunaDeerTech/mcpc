@@ -9,7 +9,7 @@ import PageHeader from "../components/PageHeader.vue";
 import RefreshButton from "../components/RefreshButton.vue";
 import LoadState from "../components/LoadState.vue";
 import EmptyState from "../components/EmptyState.vue";
-import ValueField from "../components/ValueField.vue";
+import InlineCopyValue from "../components/InlineCopyValue.vue";
 import AppModal from "../components/AppModal.vue";
 import NameForm from "../components/NameForm.vue";
 const {
@@ -85,7 +85,6 @@ async function submit() {
           <thead>
             <tr>
               <th>项目</th>
-              <th>MCP 地址</th>
               <th>挂载目录</th>
               <th>创建时间</th>
               <th><span class="sr-only">操作</span></th>
@@ -103,12 +102,16 @@ async function submit() {
                       class="table-primary"
                       :to="`/projects/${project.id}`"
                       >{{ project.name }}</RouterLink
-                    ><ValueField :value="project.id" label="ID" compact />
+                    ><span class="project-id-actions"
+                      ><InlineCopyValue :value="project.id" full />
+                      <InlineCopyValue
+                        class="project-mcp-copy"
+                        :value="project.mcp_url"
+                        copy-label="复制 MCP 地址"
+                        copied-label="已复制 MCP 地址"
+                    /></span>
                   </div>
                 </div>
-              </td>
-              <td class="address-cell">
-                <ValueField :value="project.mcp_url" label="地址" />
               </td>
               <td class="count-cell">
                 <span class="count-chip">{{

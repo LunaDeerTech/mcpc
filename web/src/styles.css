@@ -608,6 +608,10 @@ select:disabled {
   color: var(--muted);
   margin-top: 4px;
 }
+.resource-main > .inline-copy-value,
+.project-id-actions {
+  margin-top: 4px;
+}
 .overview-status {
   display: flex;
   align-items: flex-end;
@@ -757,18 +761,15 @@ select:disabled {
   width: 11%;
 }
 .projects-table th:nth-child(1) {
-  width: 26%;
+  width: 54%;
 }
 .projects-table th:nth-child(2) {
-  width: 33%;
+  width: 17%;
 }
 .projects-table th:nth-child(3) {
-  width: 15%;
+  width: 18%;
 }
 .projects-table th:nth-child(4) {
-  width: 15%;
-}
-.projects-table th:nth-child(5) {
   width: 11%;
 }
 .mounts-table th:nth-child(1) {
@@ -795,11 +796,6 @@ select:disabled {
 .time-cell {
   color: var(--muted);
   font-size: 12px;
-}
-.mount-diagnostics {
-  color: var(--muted);
-  font-size: 12px;
-  margin-top: 8px;
 }
 .mount-alias {
   display: block;
@@ -842,11 +838,60 @@ select:disabled {
 .name-cell > .value-field {
   margin-top: 4px;
 }
-.mount-diagnostics > summary {
-  display: inline-block;
+.inline-copy-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+  vertical-align: middle;
 }
-.mount-diagnostics p {
-  margin-top: 8px;
+.inline-copy-code {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.inline-copy-value.full {
+  align-items: flex-start;
+}
+.inline-copy-value.full .inline-copy-code {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+.inline-copy-button {
+  flex: 0 0 auto;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.inline-copy-error {
+  flex-basis: 100%;
+}
+.project-id-actions {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.project-id-actions > .inline-copy-value:first-child {
+  flex: 1 1 360px;
+}
+.project-mcp-copy .inline-copy-code,
+.endpoint-copy-action .inline-copy-code {
+  display: none;
 }
 .value-field {
   display: flex;
@@ -952,6 +997,21 @@ select:disabled {
 }
 .endpoint-panel code {
   color: #175cd3;
+}
+.endpoint-value-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+.endpoint-value-row > code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.endpoint-copy-action {
+  flex: 0 0 auto;
 }
 .endpoint-heading {
   display: flex;
@@ -1263,9 +1323,27 @@ select:disabled {
 .mount-context > strong {
   overflow-wrap: anywhere;
 }
-.mount-context > details {
+.mount-context-value {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 12px;
   color: var(--muted);
   font-size: 12px;
+  line-height: 20px;
+}
+.mount-context-value > code {
+  color: #344054;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  user-select: text;
+}
+.mount-path-value {
+  display: flex;
+  margin-top: 4px;
+  max-width: 100%;
+}
+.mount-path-value .inline-copy-code {
+  flex: 1;
 }
 .delete-target {
   font-size: 16px;
@@ -2030,9 +2108,6 @@ select:disabled {
   .responsive-table .count-cell {
     grid-area: count;
   }
-  .responsive-table .address-cell {
-    grid-area: address;
-  }
   .responsive-table .permissions-cell {
     grid-area: permissions;
   }
@@ -2040,7 +2115,7 @@ select:disabled {
     grid-template-areas: "name status" "platform platform" "time action";
   }
   .projects-table tr {
-    grid-template-areas: "name action" "count time" "address address";
+    grid-template-areas: "name action" "count time";
   }
   .mounts-table tr {
     grid-template-areas: "name name" "status permissions" "action action";
@@ -2101,6 +2176,15 @@ select:disabled {
   }
   .resource-main .value-field.compact summary {
     max-width: 100%;
+  }
+  .project-id-actions {
+    gap: 6px 10px;
+  }
+  .project-id-actions > .inline-copy-value:first-child {
+    flex-basis: 100%;
+  }
+  .endpoint-value-row {
+    flex-wrap: wrap;
   }
   .platform-cell {
     color: var(--muted);

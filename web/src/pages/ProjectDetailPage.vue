@@ -43,6 +43,7 @@ import RefreshButton from "../components/RefreshButton.vue";
 import LoadState from "../components/LoadState.vue";
 import EmptyState from "../components/EmptyState.vue";
 import ValueField from "../components/ValueField.vue";
+import InlineCopyValue from "../components/InlineCopyValue.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import AppModal from "../components/AppModal.vue";
 import AppSelect from "../components/AppSelect.vue";
@@ -396,7 +397,7 @@ async function closePublicTunnel(tunnelId: string) {
         ><span class="resource-icon purple"
           ><FolderKanban :size="22" /></span></template
       ><template v-if="data" #subtitle
-        ><ValueField :value="id" label="ID" compact /></template
+        ><InlineCopyValue :value="id" /></template
       ><RefreshButton :loading="loading" @click="refresh()" />
       <details
         v-if="data"
@@ -440,7 +441,15 @@ async function closePublicTunnel(tunnelId: string) {
     <template v-if="data"
       ><section class="endpoint-panel">
         <h2>项目 MCP 地址</h2>
-        <ValueField :value="data.project.mcp_url" label="地址" />
+        <div class="endpoint-value-row">
+          <code>{{ data.project.mcp_url }}</code>
+          <InlineCopyValue
+            class="endpoint-copy-action"
+            :value="data.project.mcp_url"
+            copy-label="复制地址"
+            copied-label="已复制"
+          />
+        </div>
       </section>
       <section class="endpoint-panel bearer-panel">
         <div class="endpoint-heading">
@@ -509,20 +518,11 @@ async function closePublicTunnel(tunnelId: string) {
                     >{{ mount.luna_name }}</RouterLink
                   ><small v-if="duplicateAlias(mount)" class="mount-device-id"
                     >设备 ID · <code>{{ mount.luna_id }}</code></small
-                  ><ValueField
+                  ><InlineCopyValue
+                    class="mount-path-value"
                     :value="mount.path"
-                    label="路径"
-                    :full="duplicateAlias(mount)"
+                    tooltip
                   />
-                  <details class="mount-diagnostics">
-                    <summary>挂载信息</summary>
-                    <p>
-                      添加时已验证<span v-if="mount.path === '/'">
-                        · 根目录</span
-                      >
-                    </p>
-                    <ValueField :value="mount.id" label="ID" compact />
-                  </details>
                 </td>
                 <td class="status-cell">
                   <StatusBadge v-bind="statusMount(mount)" />
@@ -781,12 +781,13 @@ async function closePublicTunnel(tunnelId: string) {
       @close="editMount = null"
       ><div v-if="editMount" class="stack">
         <div class="mount-context">
-          <strong>{{ editMount.luna_name }}</strong
-          ><ValueField :value="editMount.path" label="路径" />
-          <details>
-            <summary>挂载 ID</summary>
-            <ValueField :value="editMount.id" label="ID" />
-          </details>
+          <strong>{{ editMount.luna_name }}</strong>
+          <div class="mount-context-value">
+            <span>路径</span><code>{{ editMount.path }}</code>
+          </div>
+          <div class="mount-context-value">
+            <span>挂载 ID</span><code>{{ editMount.id }}</code>
+          </div>
         </div>
         <div class="field">
           <label for="edit-mount-alias">显示别名</label

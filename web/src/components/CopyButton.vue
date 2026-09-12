@@ -35,7 +35,7 @@ onBeforeUnmount(() => clearTimeout(timer));
         >{{ copied ? "已复制" : label }}</span
       ></button
     ><small v-if="failed" class="form-error" role="alert"
-      >复制失败，请展开并手动选择文本。</small
+      >复制失败，请手动选择文本。</small
     ></span
   >
 </template>

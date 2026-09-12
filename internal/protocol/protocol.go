@@ -10,6 +10,7 @@ const Version = 1
 const (
 	TypeHello           = "hello"
 	TypeHeartbeat       = "heartbeat"
+	TypeHeartbeatAck    = "heartbeat_ack"
 	TypeRequest         = "request"
 	TypeChunk           = "chunk"
 	TypeResponse        = "response"

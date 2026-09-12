@@ -529,3 +529,65 @@ func TestDeleteLunaRejectsProjectMounts(t *testing.T) {
 		t.Fatalf("mounted Luna should remain after rejected deletion: %v", err)
 	}
 }
+
+func TestRotateLunaTokenInvalidatesDeviceCredentialAndKeepsMounts(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	enrollment, err := s.CreateLuna("Rotate Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if _, err := s.EnrollLuna(enrollment.Token, oldKey, "1.0.0", "linux", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	project, err := s.CreateProject("Rotate Workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount, err := s.AddMount(project.ID, enrollment.Luna.ID, "/tmp/rotate-work", true, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rotated, err := s.RotateLunaToken(enrollment.Luna.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated.Token == "" {
+		t.Fatal("rotation did not return a new enrollment token")
+	}
+	luna, err := s.GetLuna(enrollment.Luna.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if luna.PublicKey != "" {
+		t.Fatalf("device credential should be invalidated, got public key %q", luna.PublicKey)
+	}
+	if luna.Revoked {
+		t.Fatal("credential rotation must not revoke the Luna identity")
+	}
+	keptMount, err := s.GetMount(mount.ID)
+	if err != nil {
+		t.Fatalf("rotation should keep project mounts: %v", err)
+	}
+	if keptMount.LunaID != enrollment.Luna.ID {
+		t.Fatalf("mount changed Luna after rotation: %#v", keptMount)
+	}
+
+	const newKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	if _, err := s.EnrollLuna(rotated.Token, newKey, "1.0.1", "linux", "amd64"); err != nil {
+		t.Fatalf("new enrollment token should restore the same Luna: %v", err)
+	}
+	reenrolled, err := s.GetLuna(enrollment.Luna.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reenrolled.PublicKey != newKey || reenrolled.ID != enrollment.Luna.ID {
+		t.Fatalf("unexpected re-enrolled Luna: %#v", reenrolled)
+	}
+}

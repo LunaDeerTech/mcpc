@@ -136,6 +136,7 @@ async function action(kind: "rotate" | "revoke") {
     if (kind === "rotate") {
       token.value = await rotateLunaToken(id.value);
       rotateOpen.value = false;
+      await refresh();
     } else {
       await revokeLuna(id.value);
       await router.push("/lunas");
@@ -297,8 +298,8 @@ async function action(kind: "rotate" | "revoke") {
       <section class="panel settings-panel">
         <div class="setting-row">
           <div>
-            <h2>注册令牌</h2>
-            <p>重新生成一次性安装命令，旧的未使用令牌会失效。</p>
+            <h2>设备凭据</h2>
+            <p>轮换后当前设备会立即断开，需要重新运行安装命令完成注册。</p>
           </div>
           <button
             class="button secondary"
@@ -308,7 +309,7 @@ async function action(kind: "rotate" | "revoke") {
               rotateOpen = true;
             "
           >
-            <RotateCcw :size="16" />轮换令牌
+            <RotateCcw :size="16" />轮换设备凭据
           </button>
         </div>
         <div class="setting-row">
@@ -364,10 +365,13 @@ async function action(kind: "rotate" | "revoke") {
     >
     <AppModal
       :open="rotateOpen"
-      :title="`轮换令牌 · ${luna?.name || ''}`"
+      :title="`轮换设备凭据 · ${luna?.name || ''}`"
       :busy="actionLoading"
       @close="rotateOpen = false"
-      ><p>旧的未使用令牌会立即失效。确认后请在 15 分钟内运行新的安装命令。</p>
+      ><p>
+        当前 Luna 会立即断开，现有设备凭据永久失效。确认后请在 15
+        分钟内于目标设备运行新的安装命令重新注册；Luna ID 和项目挂载不会改变。
+      </p>
       <p v-if="actionError" class="form-error" role="alert">
         {{ actionError }}
       </p>
@@ -384,7 +388,7 @@ async function action(kind: "rotate" | "revoke") {
             :disabled="actionLoading"
             @click="action('rotate')"
           >
-            {{ actionLoading ? "生成中…" : "确认轮换" }}
+            {{ actionLoading ? "轮换中…" : "确认轮换" }}
           </button>
         </div></template
       ></AppModal

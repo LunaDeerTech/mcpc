@@ -41,7 +41,7 @@ import (
 //go:embed assets/install.sh
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.4.0"
+const defaultVersion = "0.4.1"
 
 type Config struct {
 	ListenAddr       string
@@ -1474,6 +1474,8 @@ func (s *Server) rotateLunaToken(w http.ResponseWriter, r *http.Request) {
 		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = s.store.CloseTunnelsForLuna(lunaID)
+	s.broker.Disconnect(lunaID)
 	w.Header().Set("Cache-Control", "no-store")
 	auth.JSON(w, http.StatusOK, map[string]any{"token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token)})
 }

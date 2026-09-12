@@ -3,11 +3,13 @@ package luna
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadUsesRuntimeVersionInsteadOfStoredVersion(t *testing.T) {
@@ -83,5 +85,31 @@ func TestEnrollReportsAndPersistsRuntimeVersion(t *testing.T) {
 	}
 	if saved.Version != "0.3.1" || saved.Config.Version != "0.3.0" {
 		t.Fatalf("upgrade should use binary version without rewriting legacy config: runtime=%q config=%q", saved.Version, saved.Config.Version)
+	}
+}
+
+func TestChallengeClassifiesAuthenticationFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"challenge_denied"}`, http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	client := &Client{Config: Config{TerraURL: server.URL, LunaID: "luna-1"}}
+	_, err := client.challenge(context.Background())
+	var connectErr *connectError
+	if !errors.As(err, &connectErr) || !connectErr.auth {
+		t.Fatalf("expected authentication error classification, got %v", err)
+	}
+}
+
+func TestRetryTimingHelpers(t *testing.T) {
+	if got := parseRetryAfter("7"); got != 7*time.Second {
+		t.Fatalf("Retry-After seconds mismatch: %v", got)
+	}
+	for i := 0; i < 100; i++ {
+		got := jitter(10 * time.Second)
+		if got < 8*time.Second || got > 12*time.Second {
+			t.Fatalf("jitter out of expected range: %v", got)
+		}
 	}
 }

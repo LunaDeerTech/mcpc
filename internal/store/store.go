@@ -527,8 +527,9 @@ func (s *Store) CreateLuna(name string) (*Enrollment, error) {
 	return &Enrollment{Luna: Luna{ID: id, Name: name}, Token: token}, nil
 }
 
-// RotateLunaToken creates a fresh one-time enrollment token for an existing
-// Luna. Any previously issued, unused tokens are invalidated first.
+// RotateLunaToken invalidates the Luna's current device credential and creates
+// a fresh one-time enrollment token. The Luna keeps its identity and mounts,
+// but must enroll again before it can authenticate a new agent connection.
 func (s *Store) RotateLunaToken(lunaID string) (*Enrollment, error) {
 	luna, err := s.GetLuna(lunaID)
 	if err != nil {
@@ -544,6 +545,9 @@ func (s *Store) RotateLunaToken(lunaID string) (*Enrollment, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE lunas SET public_key='' WHERE id=? AND revoked=0`, lunaID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`UPDATE luna_enrollment_tokens SET used_at=? WHERE luna_id=? AND used_at=''`, now.Format(time.RFC3339Nano), lunaID); err != nil {
 		return nil, err
 	}
@@ -553,6 +557,7 @@ func (s *Store) RotateLunaToken(lunaID string) (*Enrollment, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	luna.PublicKey = ""
 	return &Enrollment{Luna: *luna, Token: token}, nil
 }
 

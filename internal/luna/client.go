@@ -3,12 +3,14 @@ package luna
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
+	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,13 +20,30 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LunaDeerTech/mcpc/internal/protocol"
 	"github.com/coder/websocket"
 )
 
-const heartbeatInterval = 15 * time.Second
+const (
+	heartbeatInterval      = 15 * time.Second
+	serverInactivityLimit  = 40 * time.Second
+	stableConnectionPeriod = 30 * time.Second
+	maxReconnectBackoff    = 10 * time.Second
+	connectionAttemptLimit = 10 * time.Second
+	writeTimeout           = 5 * time.Second
+)
+
+type connectError struct {
+	err        error
+	auth       bool
+	retryAfter time.Duration
+}
+
+func (e *connectError) Error() string { return e.err.Error() }
+func (e *connectError) Unwrap() error { return e.err }
 
 type Config struct {
 	LunaID     string `json:"luna_id"`
@@ -98,7 +117,7 @@ func Enroll(ctx context.Context, terraURL, token, configPath, runtimeVersion str
 	if configPath == "" {
 		configPath = DefaultConfigPath()
 	}
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := ed25519.GenerateKey(cryptorand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -186,52 +205,93 @@ func (c *Client) Run(ctx context.Context) error {
 	defer runtime.Close()
 	backoff := time.Second
 	for {
-		err := c.connectOnce(ctx, private, runtime)
+		connectedFor, err := c.connectOnce(ctx, private, runtime)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(backoff):
-			}
-			if backoff < 30*time.Second {
-				backoff *= 2
-				if backoff > 30*time.Second {
-					backoff = 30 * time.Second
-				}
-			}
-			continue
+		if connectedFor >= stableConnectionPeriod {
+			backoff = time.Second
 		}
-		backoff = time.Second
+		delay := jitter(backoff)
+		var cErr *connectError
+		if errors.As(err, &cErr) {
+			switch {
+			case cErr.auth:
+				delay = jitter(30 * time.Second)
+				log.Printf("mcpc-luna: authentication rejected; device may require re-enrollment")
+			case cErr.retryAfter > 0:
+				delay = cErr.retryAfter
+			}
+		}
+		if err != nil {
+			log.Printf("mcpc-luna: Terra connection lost: %v; retrying in %s", err, delay.Round(100*time.Millisecond))
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		if connectedFor < stableConnectionPeriod && (cErr == nil || (!cErr.auth && cErr.retryAfter == 0)) {
+			backoff *= 2
+			if backoff > maxReconnectBackoff {
+				backoff = maxReconnectBackoff
+			}
+		}
 	}
 }
 
-func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt *Runtime) error {
-	challenge, err := c.challenge(ctx)
+func jitter(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	return time.Duration(float64(base) * (0.8 + mathrand.Float64()*0.4))
+}
+
+func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt *Runtime) (time.Duration, error) {
+	log.Printf("mcpc-luna: connecting to Terra %s", c.Config.TerraURL)
+	attemptCtx, attemptCancel := context.WithTimeout(ctx, connectionAttemptLimit)
+	challenge, err := c.challenge(attemptCtx)
+	attemptCancel()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	signature := ed25519.Sign(private, []byte(challenge.Nonce+"|"+timestamp+"|"+c.Config.LunaID))
 	wsURL, err := websocketURL(c.Config.TerraURL, c.Config.LunaID, challenge.Nonce, timestamp, base64.RawURLEncoding.EncodeToString(signature))
 	if err != nil {
-		return err
+		return 0, err
 	}
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	dialCtx, dialCancel := context.WithTimeout(ctx, connectionAttemptLimit)
+	conn, resp, err := websocket.Dial(dialCtx, wsURL, nil)
+	dialCancel()
 	if err != nil {
-		return err
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return 0, &connectError{err: fmt.Errorf("websocket authentication failed: %w", err), auth: true}
+		}
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			return 0, &connectError{err: err, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+		}
+		return 0, err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "agent stopping")
 	conn.SetReadLimit(8 << 20)
 	writer := &wsWriter{conn: conn}
 	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy"}, Processes: rt.Snapshot("", "")})
-	if err := writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload}); err != nil {
-		return err
+	helloCtx, helloCancel := context.WithTimeout(ctx, connectionAttemptLimit)
+	if err := writer.send(helloCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload}); err != nil {
+		helloCancel()
+		return 0, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	helloCancel()
+	connectedAt := time.Now()
+	log.Printf("mcpc-luna: connected to Terra")
+	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var lastServerActivity atomic.Int64
+	lastServerActivity.Store(time.Now().UnixNano())
+	var serverTimedOut atomic.Bool
 	var pendingMu sync.Mutex
 	pending := make(map[string]context.CancelFunc)
 	defer func() {
@@ -242,6 +302,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		}
 		pendingMu.Unlock()
 	}()
+
 	heartbeat := time.NewTicker(heartbeatInterval)
 	defer heartbeat.Stop()
 	writeErr := make(chan error, 1)
@@ -249,15 +310,17 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		for {
 			select {
 			case <-heartbeat.C:
-				if err := writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeat, Payload: mustJSON(rt.Snapshot("", ""))}); err != nil {
+				writeCtx, writeCancel := context.WithTimeout(sessionCtx, writeTimeout)
+				err := writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeat, Payload: mustJSON(rt.Snapshot("", ""))})
+				if err == nil {
+					err = writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeProcessSnapshot, Payload: mustJSON(rt.Snapshot("", ""))})
+				}
+				writeCancel()
+				if err != nil {
 					writeErr <- err
 					return
 				}
-				if err := writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeProcessSnapshot, Payload: mustJSON(rt.Snapshot("", ""))}); err != nil {
-					writeErr <- err
-					return
-				}
-			case <-ctx.Done():
+			case <-sessionCtx.Done():
 				return
 			}
 		}
@@ -266,38 +329,63 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		select {
 		case <-writeErr:
 			cancel()
-		case <-ctx.Done():
+		case <-sessionCtx.Done():
 		}
 	}()
-	for {
-		_, data, err := conn.Read(ctx)
-		if err != nil {
-			return err
+
+	liveness := time.NewTicker(5 * time.Second)
+	defer liveness.Stop()
+	go func() {
+		for {
+			select {
+			case <-liveness.C:
+				last := time.Unix(0, lastServerActivity.Load())
+				if time.Since(last) > serverInactivityLimit {
+					serverTimedOut.Store(true)
+					cancel()
+					return
+				}
+			case <-sessionCtx.Done():
+				return
+			}
 		}
+	}()
+
+	for {
+		_, data, err := conn.Read(sessionCtx)
+		if err != nil {
+			if serverTimedOut.Load() {
+				return time.Since(connectedAt), errors.New("Terra heartbeat timeout")
+			}
+			return time.Since(connectedAt), err
+		}
+		lastServerActivity.Store(time.Now().UnixNano())
 		var envelope protocol.Envelope
 		if err := json.Unmarshal(data, &envelope); err != nil || envelope.Version != protocol.Version {
 			continue
 		}
 		switch envelope.Type {
+		case protocol.TypeHeartbeatAck:
+			continue
 		case protocol.TypeRequest:
 			var request protocol.Request
 			if err := json.Unmarshal(envelope.Payload, &request); err != nil {
-				_ = writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: envelope.RequestID, Payload: mustJSON(protocol.Response{OK: false, Code: "INVALID_REQUEST", Message: err.Error()})})
+				_ = writer.send(sessionCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: envelope.RequestID, Payload: mustJSON(protocol.Response{OK: false, Code: "INVALID_REQUEST", Message: err.Error()})})
 				continue
 			}
-			requestCtx := ctx
-			var cancel context.CancelFunc
+			requestCtx := sessionCtx
+			var requestCancel context.CancelFunc
 			if !envelope.Deadline.IsZero() {
-				requestCtx, cancel = context.WithDeadline(ctx, envelope.Deadline)
+				requestCtx, requestCancel = context.WithDeadline(sessionCtx, envelope.Deadline)
 			} else {
-				requestCtx, cancel = context.WithTimeout(ctx, 15*time.Minute)
+				requestCtx, requestCancel = context.WithTimeout(sessionCtx, 15*time.Minute)
 			}
 			pendingMu.Lock()
-			pending[envelope.RequestID] = cancel
+			pending[envelope.RequestID] = requestCancel
 			pendingMu.Unlock()
 			go func(id, operation string, req protocol.Request, callCtx context.Context) {
 				response := rt.Handle(callCtx, operation, req)
-				_ = writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: id, Operation: operation, Payload: mustJSON(response)})
+				_ = writer.send(sessionCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: id, Operation: operation, Payload: mustJSON(response)})
 				pendingMu.Lock()
 				if cancel := pending[id]; cancel != nil {
 					cancel()
@@ -308,7 +396,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		case protocol.TypeTunnelOpen:
 			var open protocol.TunnelOpen
 			if json.Unmarshal(envelope.Payload, &open) == nil {
-				go c.openTunnelStream(ctx, rt, open)
+				go c.openTunnelStream(sessionCtx, rt, open)
 			}
 		case protocol.TypeCancel:
 			pendingMu.Lock()
@@ -334,13 +422,33 @@ func (c *Client) challenge(ctx context.Context) (challengeResponse, error) {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
-		return challengeResponse{}, fmt.Errorf("challenge failed (%s): %s", resp.Status, strings.TrimSpace(string(data)))
+		err := fmt.Errorf("challenge failed (%s): %s", resp.Status, strings.TrimSpace(string(data)))
+		if resp.StatusCode == http.StatusUnauthorized {
+			return challengeResponse{}, &connectError{err: err, auth: true}
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return challengeResponse{}, &connectError{err: err, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+		}
+		return challengeResponse{}, err
 	}
 	var out challengeResponse
 	if err := json.Unmarshal(data, &out); err != nil || out.Nonce == "" {
 		return challengeResponse{}, errors.New("invalid challenge response")
 	}
 	return out, nil
+}
+
+func parseRetryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if delay := time.Until(when); delay > 0 {
+			return delay
+		}
+	}
+	return 0
 }
 
 func websocketURL(base, lunaID, nonce, timestamp, signature string) (string, error) {

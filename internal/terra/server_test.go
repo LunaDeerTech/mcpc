@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/LunaDeerTech/mcpc/internal/auth"
+	lunaclient "github.com/LunaDeerTech/mcpc/internal/luna"
 	"github.com/LunaDeerTech/mcpc/internal/protocol"
 	"github.com/LunaDeerTech/mcpc/internal/store"
 	"github.com/coder/websocket"
@@ -1342,4 +1344,187 @@ func readTestEnvelope(conn *websocket.Conn, timeout time.Duration) (protocol.Env
 		return protocol.Envelope{}, err
 	}
 	return envelope, nil
+}
+
+func TestRotateLunaCredentialsDisconnectsActiveAgentAndHeartbeatAck(t *testing.T) {
+	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+		Web:           web,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+
+	enrollment, err := server.store.CreateLuna("Credential Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.store.EnrollLuna(enrollment.Token, base64.RawURLEncoding.EncodeToString(public), "1.0.0", "linux", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	conn := connectTestAgent(t, server, httpServer.URL, enrollment.Luna.ID, private)
+	defer conn.CloseNow()
+
+	heartbeat, err := json.Marshal(protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Write(context.Background(), websocket.MessageText, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := readTestEnvelope(conn, time.Second)
+	if err != nil {
+		t.Fatalf("read heartbeat ack: %v", err)
+	}
+	if ack.Type != protocol.TypeHeartbeatAck {
+		t.Fatalf("expected heartbeat ack, got %#v", ack)
+	}
+
+	login := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(`{"password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(login, loginReq)
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var session struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &session); err != nil || session.CSRF == "" {
+		t.Fatalf("missing session csrf: %s", login.Body.String())
+	}
+	cookies := login.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("login did not return a session cookie")
+	}
+
+	rotated := httptest.NewRecorder()
+	rotateReq := httptest.NewRequest(http.MethodPost, "/api/v1/lunas/"+enrollment.Luna.ID+"/rotate-token", nil)
+	rotateReq.AddCookie(cookies[0])
+	rotateReq.Header.Set("X-CSRF-Token", session.CSRF)
+	server.Handler().ServeHTTP(rotated, rotateReq)
+	if rotated.Code != http.StatusOK {
+		t.Fatalf("rotate credentials: %d %s", rotated.Code, rotated.Body.String())
+	}
+	var result struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rotated.Body.Bytes(), &result); err != nil || result.Token == "" {
+		t.Fatalf("rotation did not return enrollment token: %s", rotated.Body.String())
+	}
+	deadline := time.Now().Add(time.Second)
+	for server.broker.Online(enrollment.Luna.ID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if server.broker.Online(enrollment.Luna.ID) {
+		t.Fatal("credential rotation should disconnect the active Luna immediately")
+	}
+	if _, _, err := server.broker.IssueChallenge(enrollment.Luna.ID); err == nil {
+		t.Fatal("old device credential should no longer be challengeable")
+	}
+
+	newPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reenrolled, err := server.store.EnrollLuna(result.Token, base64.RawURLEncoding.EncodeToString(newPublic), "1.0.1", "linux", "amd64")
+	if err != nil {
+		t.Fatalf("new enrollment token should restore device identity: %v", err)
+	}
+	if reenrolled.ID != enrollment.Luna.ID {
+		t.Fatalf("credential rotation changed Luna ID: got %s want %s", reenrolled.ID, enrollment.Luna.ID)
+	}
+}
+
+func TestLunaReconnectsAfterTerraRestart(t *testing.T) {
+	web := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=app>MCPC SPA</div>")}}
+	dataPath := filepath.Join(t.TempDir(), "mcpc.db")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	publicURL := "http://" + addr
+
+	newTerra := func() *Server {
+		server, err := New(Config{
+			PublicURL:     publicURL,
+			AdminPassword: "secret",
+			DataPath:      dataPath,
+			Web:           web,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return server
+	}
+
+	first := newTerra()
+	httpFirst := &http.Server{Handler: first.Handler()}
+	go func() { _ = httpFirst.Serve(listener) }()
+
+	enrollment, err := first.store.CreateLuna("Reconnect Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "luna-config.json")
+	client, err := lunaclient.Enroll(context.Background(), publicURL, enrollment.Token, configPath, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+
+	waitOnline := func(server *Server, timeout time.Duration) bool {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if server.broker.Online(enrollment.Luna.ID) {
+				return true
+			}
+			select {
+			case err := <-runDone:
+				t.Fatalf("Luna client stopped unexpectedly: %v", err)
+			default:
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitOnline(first, 3*time.Second) {
+		t.Fatal("Luna did not connect to initial Terra")
+	}
+
+	if err := httpFirst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	listener, err = net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("reopen Terra listener: %v", err)
+	}
+	second := newTerra()
+	defer second.Close()
+	httpSecond := &http.Server{Handler: second.Handler()}
+	defer httpSecond.Close()
+	go func() { _ = httpSecond.Serve(listener) }()
+
+	started := time.Now()
+	if !waitOnline(second, 5*time.Second) {
+		t.Fatal("Luna did not reconnect after Terra restart")
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("Luna reconnected too slowly after stable connection: %v", elapsed)
+	}
 }

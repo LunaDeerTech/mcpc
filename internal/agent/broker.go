@@ -141,7 +141,7 @@ func (b *Broker) ServeTunnelStream(w http.ResponseWriter, r *http.Request) error
 	if wait == nil || !wait.ExpiresAt.After(time.Now().UTC()) {
 		return ErrUnauthorized
 	}
-	if luna, err := b.store.GetLuna(wait.LunaID); err != nil || luna.Revoked {
+	if luna, err := b.store.GetLuna(wait.LunaID); err != nil || luna.Revoked || luna.PublicKey == "" {
 		return ErrUnauthorized
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -196,7 +196,7 @@ func (b *Broker) VerifyChallenge(lunaID, nonce, signature, timestamp string) err
 		return ErrUnauthorized
 	}
 	l, err := b.store.GetLuna(lunaID)
-	if err != nil {
+	if err != nil || l.Revoked || l.PublicKey == "" {
 		return ErrUnauthorized
 	}
 	publicKey, err := base64.RawURLEncoding.DecodeString(l.PublicKey)
@@ -243,15 +243,18 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 		_ = c.Close(websocket.StatusPolicyViolation, "hello required")
 		return err
 	}
-	if luna, err := b.store.GetLuna(lunaID); err != nil || luna.Revoked {
-		_ = c.Close(websocket.StatusPolicyViolation, "luna revoked")
+	b.mu.Lock()
+	luna, err := b.store.GetLuna(lunaID)
+	if err != nil || luna.Revoked || luna.PublicKey == "" {
+		b.mu.Unlock()
+		_ = c.Close(websocket.StatusPolicyViolation, "luna credential invalid")
 		return ErrUnauthorized
 	}
 	if err := b.store.UpdateLunaRuntime(lunaID, conn.hello.Version, conn.hello.OS, conn.hello.Arch); err != nil {
+		b.mu.Unlock()
 		_ = c.Close(websocket.StatusCode(1011), "failed to persist Luna runtime metadata")
 		return err
 	}
-	b.mu.Lock()
 	if old := b.conns[lunaID]; old != nil {
 		old.close(websocket.StatusPolicyViolation, "replaced by newer connection")
 	}
@@ -264,7 +267,7 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 }
 
 func (b *Broker) heartbeatMonitor(c *Connection) {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -272,7 +275,7 @@ func (b *Broker) heartbeatMonitor(c *Connection) {
 			c.mu.Lock()
 			last := c.lastHeartbeat
 			c.mu.Unlock()
-			if time.Since(last) > 45*time.Second {
+			if time.Since(last) > 40*time.Second {
 				c.close(websocket.StatusPolicyViolation, "heartbeat timeout")
 				return
 			}
@@ -326,6 +329,9 @@ func (b *Broker) readLoop(c *Connection) {
 			c.lastHeartbeat = time.Now().UTC()
 			c.mu.Unlock()
 			_ = b.store.TouchLuna(c.lunaID)
+			ackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.send(ackCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeatAck})
+			cancel()
 		case protocol.TypeResponse:
 			c.mu.Lock()
 			ch := c.pending[env.RequestID]
@@ -375,7 +381,7 @@ func (c *Connection) close(status websocket.StatusCode, reason string) {
 }
 
 func (b *Broker) Dispatch(ctx context.Context, lunaID, operation string, request protocol.Request) (protocol.Response, error) {
-	if luna, err := b.store.GetLuna(lunaID); err != nil || luna.Revoked {
+	if luna, err := b.store.GetLuna(lunaID); err != nil || luna.Revoked || luna.PublicKey == "" {
 		return protocol.Response{}, ErrOffline
 	}
 	b.mu.RLock()

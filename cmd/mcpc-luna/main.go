@@ -43,7 +43,7 @@ func enroll(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	client, err := luna.Enroll(context.Background(), *terraURL, *token, *config)
+	client, err := luna.Enroll(context.Background(), *terraURL, *token, *config, version)
 	if err != nil {
 		return err
 	}
@@ -58,7 +58,7 @@ func run(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	client, err := luna.Load(*configPath)
+	client, err := luna.Load(*configPath, version)
 	if err != nil {
 		return err
 	}

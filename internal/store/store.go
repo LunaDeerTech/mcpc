@@ -642,6 +642,17 @@ func (s *Store) TouchLuna(id string) error {
 	return err
 }
 
+func (s *Store) UpdateLunaRuntime(id, version, goos, arch string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.Exec(`UPDATE lunas SET
+		version=CASE WHEN ?='' THEN version ELSE ? END,
+		os=CASE WHEN ?='' THEN os ELSE ? END,
+		arch=CASE WHEN ?='' THEN arch ELSE ? END,
+		last_seen=?
+		WHERE id=? AND revoked=0`, version, version, goos, goos, arch, arch, now, id)
+	return err
+}
+
 func (s *Store) RenameLuna(id, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {

@@ -1253,7 +1253,7 @@ func (s *Server) enrollAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	auth.JSON(w, http.StatusOK, map[string]any{"luna_id": luna.ID, "name": luna.Name, "terra_url": s.cfg.PublicURL, "version": s.cfg.Version})
+	auth.JSON(w, http.StatusOK, map[string]any{"luna_id": luna.ID, "name": luna.Name, "terra_url": s.cfg.PublicURL, "version": luna.Version, "terra_version": s.cfg.Version})
 }
 
 func (s *Server) agentChallenge(w http.ResponseWriter, r *http.Request) {

@@ -31,19 +31,22 @@ type Config struct {
 	Name       string `json:"name"`
 	TerraURL   string `json:"terra_url"`
 	PrivateKey string `json:"private_key"`
-	Version    string `json:"version"`
+	// Version is retained for compatibility with existing config files. The
+	// running agent version comes from Client.Version so upgrades never report
+	// a stale enrollment-time value.
+	Version string `json:"version"`
 }
 
 type Client struct {
 	ConfigPath string
 	Config     Config
+	Version    string
 }
 
 type enrollmentResponse struct {
 	LunaID   string `json:"luna_id"`
 	Name     string `json:"name"`
 	TerraURL string `json:"terra_url"`
-	Version  string `json:"version"`
 }
 
 type challengeResponse struct {
@@ -62,9 +65,13 @@ func DefaultConfigPath() string {
 	return filepath.Join(base, "mcpc-luna", "config.json")
 }
 
-func Load(configPath string) (*Client, error) {
+func Load(configPath, runtimeVersion string) (*Client, error) {
 	if configPath == "" {
 		configPath = DefaultConfigPath()
+	}
+	runtimeVersion = strings.TrimSpace(runtimeVersion)
+	if runtimeVersion == "" {
+		return nil, errors.New("Luna runtime version is required")
 	}
 	data, err := os.ReadFile(configPath)
 	if err != nil {
@@ -77,12 +84,16 @@ func Load(configPath string) (*Client, error) {
 	if cfg.LunaID == "" || cfg.TerraURL == "" || cfg.PrivateKey == "" {
 		return nil, errors.New("Luna config is incomplete")
 	}
-	return &Client{ConfigPath: configPath, Config: cfg}, nil
+	return &Client{ConfigPath: configPath, Config: cfg, Version: runtimeVersion}, nil
 }
 
-func Enroll(ctx context.Context, terraURL, token, configPath string) (*Client, error) {
+func Enroll(ctx context.Context, terraURL, token, configPath, runtimeVersion string) (*Client, error) {
 	if strings.TrimSpace(terraURL) == "" || strings.TrimSpace(token) == "" {
 		return nil, errors.New("terra URL and enrollment token are required")
+	}
+	runtimeVersion = strings.TrimSpace(runtimeVersion)
+	if runtimeVersion == "" {
+		return nil, errors.New("Luna runtime version is required")
 	}
 	if configPath == "" {
 		configPath = DefaultConfigPath()
@@ -94,7 +105,7 @@ func Enroll(ctx context.Context, terraURL, token, configPath string) (*Client, e
 	payload := map[string]string{
 		"token":      token,
 		"public_key": base64.RawURLEncoding.EncodeToString(private.Public().(ed25519.PublicKey)),
-		"version":    defaultLunaVersion(),
+		"version":    runtimeVersion,
 		"os":         runtime.GOOS,
 		"arch":       runtime.GOARCH,
 	}
@@ -121,18 +132,13 @@ func Enroll(ctx context.Context, terraURL, token, configPath string) (*Client, e
 	if enrolled.LunaID == "" || enrolled.TerraURL == "" {
 		return nil, errors.New("terra returned an incomplete enrollment")
 	}
-	cfg := Config{LunaID: enrolled.LunaID, Name: enrolled.Name, TerraURL: strings.TrimRight(enrolled.TerraURL, "/"), PrivateKey: base64.RawURLEncoding.EncodeToString(private), Version: enrolled.Version}
-	if cfg.Version == "" {
-		cfg.Version = defaultLunaVersion()
-	}
-	client := &Client{ConfigPath: configPath, Config: cfg}
+	cfg := Config{LunaID: enrolled.LunaID, Name: enrolled.Name, TerraURL: strings.TrimRight(enrolled.TerraURL, "/"), PrivateKey: base64.RawURLEncoding.EncodeToString(private), Version: runtimeVersion}
+	client := &Client{ConfigPath: configPath, Config: cfg, Version: runtimeVersion}
 	if err := client.Save(); err != nil {
 		return nil, err
 	}
 	return client, nil
 }
-
-func defaultLunaVersion() string { return "0.3.0" }
 
 func (c *Client) Save() error {
 	if c.ConfigPath == "" {
@@ -220,7 +226,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 	defer conn.Close(websocket.StatusNormalClosure, "agent stopping")
 	conn.SetReadLimit(8 << 20)
 	writer := &wsWriter{conn: conn}
-	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Config.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy"}, Processes: rt.Snapshot("", "")})
+	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy"}, Processes: rt.Snapshot("", "")})
 	if err := writer.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload}); err != nil {
 		return err
 	}

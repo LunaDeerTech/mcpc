@@ -1189,7 +1189,97 @@ func TestMountIDRoutesCommandToItsLuna(t *testing.T) {
 	}
 }
 
+func TestAgentHelloRefreshesPersistedRuntimeMetadata(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	enrollment, err := server.store.CreateLuna("Versioned Luna")
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.store.EnrollLuna(enrollment.Token, base64.RawURLEncoding.EncodeToString(public), "0.2.6", "darwin", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	conn := connectTestAgentWithHello(t, server, httpServer.URL, enrollment.Luna.ID, private, protocol.Hello{
+		LunaID:  enrollment.Luna.ID,
+		Name:    "Versioned Luna",
+		Version: "0.3.0",
+		OS:      "linux",
+		Arch:    "arm64",
+	})
+	defer conn.Close(websocket.StatusNormalClosure, "test complete")
+
+	persisted, err := server.store.GetLuna(enrollment.Luna.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Version != "0.3.0" || persisted.OS != "linux" || persisted.Arch != "arm64" {
+		t.Fatalf("runtime metadata was not refreshed from hello: %#v", persisted)
+	}
+	if persisted.LastSeen.IsZero() {
+		t.Fatal("hello should refresh last_seen")
+	}
+
+	response := httptest.NewRecorder()
+	server.listLunas(response, httptest.NewRequest(http.MethodGet, "/api/v1/lunas", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("list lunas: %d %s", response.Code, response.Body.String())
+	}
+	var lunas []struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+		OS      string `json:"os"`
+		Arch    string `json:"arch"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &lunas); err != nil {
+		t.Fatal(err)
+	}
+	if len(lunas) != 1 || lunas[0].ID != enrollment.Luna.ID || lunas[0].Version != "0.3.0" || lunas[0].OS != "linux" || lunas[0].Arch != "arm64" {
+		t.Fatalf("Luna API did not expose refreshed runtime metadata: %s", response.Body.String())
+	}
+}
+
+func TestInstallScriptRestartsExistingLinuxService(t *testing.T) {
+	data, err := embeddedInstallScript.ReadFile("assets/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, required := range []string{
+		`installed_version=$("$binary" version)`,
+		`systemctl --user enable mcpc-luna.service`,
+		`systemctl --user restart mcpc-luna.service`,
+		`the running service was not restarted`,
+	} {
+		if !strings.Contains(script, required) {
+			t.Fatalf("installer is missing %q", required)
+		}
+	}
+	if strings.Contains(script, `systemctl --user enable --now mcpc-luna.service`) {
+		t.Fatal("installer must restart an already-running Luna instead of relying on enable --now")
+	}
+}
+
 func connectTestAgent(t *testing.T, server *Server, baseURL, lunaID string, private ed25519.PrivateKey) *websocket.Conn {
+	t.Helper()
+	return connectTestAgentWithHello(t, server, baseURL, lunaID, private, protocol.Hello{LunaID: lunaID, Name: lunaID, Version: "test", OS: "linux", Arch: "amd64"})
+}
+
+func connectTestAgentWithHello(t *testing.T, server *Server, baseURL, lunaID string, private ed25519.PrivateKey, helloInfo protocol.Hello) *websocket.Conn {
 	t.Helper()
 	nonce, _, err := server.broker.IssueChallenge(lunaID)
 	if err != nil {
@@ -1211,7 +1301,10 @@ func connectTestAgent(t *testing.T, server *Server, baseURL, lunaID string, priv
 	if err != nil {
 		t.Fatal(err)
 	}
-	helloPayload, err := json.Marshal(protocol.Hello{LunaID: lunaID, Name: lunaID, Version: "test", OS: "linux", Arch: "amd64"})
+	if helloInfo.LunaID == "" {
+		helloInfo.LunaID = lunaID
+	}
+	helloPayload, err := json.Marshal(helloInfo)
 	if err != nil {
 		conn.Close(websocket.StatusPolicyViolation, "invalid test hello")
 		t.Fatal(err)

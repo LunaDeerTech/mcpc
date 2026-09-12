@@ -247,6 +247,10 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 		_ = c.Close(websocket.StatusPolicyViolation, "luna revoked")
 		return ErrUnauthorized
 	}
+	if err := b.store.UpdateLunaRuntime(lunaID, conn.hello.Version, conn.hello.OS, conn.hello.Arch); err != nil {
+		_ = c.Close(websocket.StatusCode(1011), "failed to persist Luna runtime metadata")
+		return err
+	}
 	b.mu.Lock()
 	if old := b.conns[lunaID]; old != nil {
 		old.close(websocket.StatusPolicyViolation, "replaced by newer connection")
@@ -254,7 +258,6 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 	b.conns[lunaID] = conn
 	b.status[lunaID] = conn.hello
 	b.mu.Unlock()
-	_ = b.store.TouchLuna(lunaID)
 	go b.readLoop(conn)
 	go b.heartbeatMonitor(conn)
 	return nil

@@ -81,6 +81,7 @@ if [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "
 fi
 chmod 755 "$tmp"
 mv "$tmp" "$binary"
+installed_version=$("$binary" version)
 
 config="$config_dir/config.json"
 if [ -n "$token" ]; then
@@ -124,8 +125,12 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 EOF
-	systemctl --user daemon-reload
-	systemctl --user enable --now mcpc-luna.service
+	if ! systemctl --user daemon-reload; then
+		echo "Luna binary was updated at $binary, but the systemd user manager is unavailable; the running service was not restarted" >&2
+		exit 1
+	fi
+	systemctl --user enable mcpc-luna.service
+	systemctl --user restart mcpc-luna.service
 fi
 
-echo "MCPC Luna installed at $binary"
+echo "$installed_version installed at $binary"

@@ -1260,10 +1260,11 @@ func TestInstallScriptRestartsExistingLinuxService(t *testing.T) {
 	}
 	script := string(data)
 	for _, required := range []string{
-		`installed_version=$("$binary" version)`,
+		`downloaded_version=$("$tmp" version`,
 		`systemctl --user enable mcpc-luna.service`,
 		`systemctl --user restart mcpc-luna.service`,
-		`the running service was not restarted`,
+		`systemctl --user is-active --quiet mcpc-luna.service`,
+		`The systemd user manager is not available.`,
 	} {
 		if !strings.Contains(script, required) {
 			t.Fatalf("installer is missing %q", required)

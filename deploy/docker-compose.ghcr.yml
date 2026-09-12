@@ -1,6 +1,6 @@
 services:
   mcpc-terra:
-    image: ghcr.io/lunadeertech/mcpc:0.3.0
+    image: ghcr.io/lunadeertech/mcpc:0.4.0
     pull_policy: always
     restart: unless-stopped
     environment:

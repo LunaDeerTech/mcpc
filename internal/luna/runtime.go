@@ -527,100 +527,27 @@ func (r *Runtime) applyPatch(rootPath string, req protocol.PatchRequest) (any, e
 	if err != nil {
 		return nil, err
 	}
-	if req.ExpectedSHA256 != "" && !strings.EqualFold(req.ExpectedSHA256, read.SHA256) {
-		return nil, errors.New("conflict: expected sha256 does not match")
-	}
 	if read.Truncated {
 		return nil, errors.New("patch file exceeds 1 MiB limit")
 	}
 	if read.Encoding != "utf8" {
 		return nil, errors.New("patch only supports UTF-8 text files")
 	}
-	lines := splitLines(read.Content)
-	for _, hunk := range hunks {
-		lines, err = applyHunk(lines, hunk)
-		if err != nil {
-			return nil, err
-		}
+	// Lock against the exact bytes used to compute the patch. readFile's hash
+	// is a separate read and may observe a concurrent atomic replacement.
+	originalSHA256 := sha256String([]byte(read.Content))
+	if req.ExpectedSHA256 != "" && !strings.EqualFold(req.ExpectedSHA256, originalSHA256) {
+		return nil, errors.New("conflict: expected sha256 does not match")
 	}
-	content := strings.Join(lines, "")
-	_, err = r.writeFile(rootPath, protocol.FileWriteRequest{Path: path, Content: content, ExpectedSHA256: read.SHA256, CreateParents: false})
+	content, err := applyHunks(read.Content, hunks)
+	if err != nil {
+		return nil, err
+	}
+	_, err = r.writeFile(rootPath, protocol.FileWriteRequest{Path: path, Content: content, ExpectedSHA256: originalSHA256, CreateParents: false})
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"path": path, "sha256": sha256String([]byte(content))}, nil
-}
-
-type patchHunk struct {
-	lines []string
-}
-
-func parsePatch(patch string) (string, []patchHunk, error) {
-	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
-	var path string
-	var hunks []patchHunk
-	var current *patchHunk
-	for _, line := range lines {
-		switch {
-		case strings.HasPrefix(line, "*** Update File: "):
-			path = strings.TrimSpace(strings.TrimPrefix(line, "*** Update File: "))
-		case strings.HasPrefix(line, "@@"):
-			hunks = append(hunks, patchHunk{})
-			current = &hunks[len(hunks)-1]
-		case current != nil && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-")):
-			current.lines = append(current.lines, line)
-		}
-	}
-	if path == "" || len(hunks) == 0 {
-		return "", nil, errors.New("invalid patch: expected one *** Update File and at least one hunk")
-	}
-	if _, err := cleanRelative(path); err != nil {
-		return "", nil, err
-	}
-	return path, hunks, nil
-}
-
-func splitLines(content string) []string {
-	if content == "" {
-		return nil
-	}
-	lines := strings.SplitAfter(content, "\n")
-	return lines
-}
-
-func applyHunk(lines []string, h patchHunk) ([]string, error) {
-	var expected []string
-	var replacement []string
-	for _, line := range h.lines {
-		if line == "" {
-			continue
-		}
-		prefix := line[0]
-		text := line[1:]
-		if prefix != '+' {
-			expected = append(expected, text)
-		}
-		if prefix != '-' {
-			replacement = append(replacement, text)
-		}
-	}
-	for start := 0; start+len(expected) <= len(lines); start++ {
-		match := true
-		for i := range expected {
-			if strings.TrimSuffix(lines[start+i], "\n") != strings.TrimSuffix(expected[i], "\n") {
-				match = false
-				break
-			}
-		}
-		if match {
-			out := make([]string, 0, len(lines)-len(expected)+len(replacement))
-			out = append(out, lines[:start]...)
-			out = append(out, replacement...)
-			out = append(out, lines[start+len(expected):]...)
-			return out, nil
-		}
-	}
-	return nil, errors.New("conflict: patch context does not match")
 }
 
 func (r *Runtime) createDirectory(rootPath, path string) (any, error) {

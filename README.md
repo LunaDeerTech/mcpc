@@ -136,6 +136,60 @@ surface and does not read local Codex configuration, so whether a particular
 ChatGPT web account exposes a Bearer/API key field must be confirmed in that
 account's connector UI. See the [official ChatGPT MCP documentation](https://learn.chatgpt.com/zh-Hans/docs/extend/mcp).
 
+### File patches
+
+The `apply_patch` MCP tool updates **one existing UTF-8 file per call**, up to
+1 MiB before and after the edit. Pass the selected `mount_id`, a `patch` string,
+and preferably the `expected_sha256` returned by `read_file`. The result contains
+the mount-relative `path` and the SHA-256 of the saved bytes.
+
+For example, to replace one line with two lines, use this patch text:
+
+```text
+*** Begin Patch
+*** Update File: src/example.txt
+@@
+-old
++first
++second
+*** End Patch
+```
+
+Use real newline characters in the patch string; a JSON serializer represents
+them as `\n` on the wire. Do not double-escape them into literal backslash-n text.
+Both LF and CRLF patch strings are accepted, independently of the file's endings.
+
+- Include exactly one `*** Update File: <mount-relative path>` header and one
+  or more `@@` hunks. The Begin/End wrapper is optional, but must be complete
+  when present. Multiple files and Add/Delete/Move operations are rejected;
+  use separate calls and the dedicated file tools for those operations.
+- Every hunk line starts with a space (unchanged context), `-` (removal), or
+  `+` (addition). Blank lines also need the appropriate prefix. Each hunk must
+  add or remove at least one line. Unrecognized lines are errors.
+- Hunks match exact source text in forward, non-overlapping order against the
+  original file. Indentation and trailing spaces matter. For repeated context,
+  `@@ <exact source line>` starts the search at that anchor. This is not a
+  unified-diff line-number header.
+- Insertions into a non-empty file need context, an anchor, or a final
+  `*** End of File` marker. With additions only, an anchor inserts immediately
+  after its line; the EOF marker appends at EOF. With context/removals, the EOF
+  marker requires the matched block to reach the end of the file. The marker
+  must be the final line of the final hunk, before `*** End Patch` if wrapped.
+- Matching ignores LF versus CRLF. Untouched and context lines retain their
+  original endings, including mixed endings. Added lines use the original
+  file's first line ending, or LF if it has none. The output retains whether
+  the original file ended with a newline; an empty input defaults to LF and a
+  final newline. Deleting all lines produces an empty file.
+
+Parsing and matching finish before one atomic write. Invalid input, a failed
+hunk, or a stale hash leaves the file unchanged. The final write also checks
+the hash of the exact source bytes used to calculate the patch, so concurrent
+Luna writes cannot silently overwrite a newer version.
+
+Patch execution happens in **Luna**. Deploying a Terra update alone does not
+update this behavior: upgrade and restart each affected Luna as well. After
+upgrading, verify a multi-line patch and read the file back through MCP.
+
 ### Public tunnels
 
 Projects can grant a mount the `tunnel` permission and OAuth clients can request the

@@ -1044,9 +1044,19 @@ type writeArgs struct {
 }
 type patchArgs struct {
 	MountID        string `json:"mount_id" jsonschema:"stable mount UUID"`
-	Patch          string `json:"patch" jsonschema:"*** Update File patch"`
-	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	Patch          string `json:"patch" jsonschema:"single-file *** Update File patch with @@ hunks and space/+/- line prefixes; use actual newlines in this string"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty" jsonschema:"SHA-256 from read_file; a mismatch rejects the whole patch"`
 }
+
+const patchToolDescription = `Atomically patch one existing UTF-8 file (maximum 1 MiB) with optional expected_sha256 from read_file. Supply one *** Update File: <mount-relative path> and one or more @@ hunks in source order. Prefix every hunk line with space (context), - (remove) or + (add), including blank lines. The optional *** Begin Patch / *** End Patch wrapper must be complete. An @@ <exact source line> header anchors the forward search; *** End of File may end the final hunk to target EOF. Include context for insertions into non-empty files, or use an anchor/EOF marker. Multiple files, Add/Delete/Move operations and unified-diff line-number headers are unsupported. Invalid syntax or any conflict leaves the file unchanged. Context matches exactly, including indentation, except LF/CRLF terminators. Existing line endings are preserved; added lines use the file's first line ending (LF if none). Preserve whether the original file ends with a newline; empty files default to LF with a final newline. Example:
+*** Begin Patch
+*** Update File: src/example.txt
+@@
+-old
++first
++second
+*** End Patch`
+
 type moveArgs struct {
 	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
 	Source  string `json:"source" jsonschema:"source path relative to mount"`
@@ -1130,7 +1140,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 	addToolWithProject(server, projectID, claims, "write_file", "Atomically write a file with optional optimistic locking", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in writeArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "write_file", "files.write", protocol.FileWriteRequest{Path: in.Path, Content: in.Content, Encoding: in.Encoding, ExpectedSHA256: in.ExpectedSHA256, CreateParents: in.CreateParents})
 	})
-	addToolWithProject(server, projectID, claims, "apply_patch", "Apply an optimistic-locking text patch", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in patchArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "apply_patch", patchToolDescription, "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in patchArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "apply_patch", "files.write", protocol.PatchRequest{Patch: in.Patch, ExpectedSHA256: in.ExpectedSHA256})
 	})
 	addToolWithProject(server, projectID, claims, "create_directory", "Create a directory", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {

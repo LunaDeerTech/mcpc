@@ -35,6 +35,8 @@ binary=""
 service_dir=""
 plist=""
 unit=""
+verify_attempt_limit=100
+verify_interval=0.1
 
 step() {
 	printf '\n[%s/%s] %s\n' "$1" "$step_total" "$2"
@@ -238,32 +240,68 @@ start_background_service() {
 }
 
 verify_running_instance() {
-	status_json=$("$binary" status --config "$config" --json 2>/dev/null || true)
-	if ! printf '%s' "$status_json" | grep -q '"running":true'; then
-		fail "Luna instance did not become ready." "Unable to restart the Luna service." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
-	fi
-	reported_version=$(printf '%s' "$status_json" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
-	if [ "$reported_version" != "$runtime_version" ]; then
-		fail "Luna started with an unexpected version." "Expected: $runtime_version" "Reported: ${reported_version:-unknown}" "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
-	fi
-	reported_pid=$(printf '%s' "$status_json" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
-	if [ -z "$reported_pid" ]; then
-		fail "Luna status did not report a PID." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
-	fi
-	# A real status command validates the PID and command line itself. When
-	# process enumeration is available, also require exactly one matching Luna
-	# process and ensure it is the process reported by status.
-	pids=$(matching_pids)
-	if [ -n "$pids" ]; then
-		instance_count=$(printf '%s\n' "$pids" | awk 'NF {count++} END {print count + 0}')
-		if [ "$instance_count" -ne 1 ]; then
-			fail "Multiple Luna instances are running for this configuration." "Processes: $pids" "Config: $config" "The previous Luna installation was restored when possible."
+	attempt=0
+	status_json=""
+	reported_version=""
+	reported_pid=""
+	pids=""
+	instance_count=0
+	failure_kind="not_ready"
+	last_detail="Status command returned no output."
+	while [ "$attempt" -lt "$verify_attempt_limit" ]; do
+		status_json=$("$binary" status --config "$config" --json 2>/dev/null || true)
+		if ! printf '%s' "$status_json" | grep -Eq '"running"[[:space:]]*:[[:space:]]*true'; then
+			failure_kind="not_ready"
+			last_detail="Last status: ${status_json:-unavailable}"
+		else
+			reported_version=$(printf '%s' "$status_json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+			reported_pid=$(printf '%s' "$status_json" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+			if [ "$reported_version" != "$runtime_version" ]; then
+				failure_kind="version"
+				last_detail="Expected: $runtime_version; reported: ${reported_version:-unknown}"
+			elif [ -z "$reported_pid" ]; then
+				failure_kind="pid"
+				last_detail="Status did not report a PID."
+			else
+				# A real status command validates the PID and command line itself. When
+				# process enumeration is available, also require exactly one matching
+				# process and ensure it is the process reported by status.
+				pids=$(matching_pids)
+				if [ -n "$pids" ]; then
+					instance_count=$(printf '%s\n' "$pids" | awk 'NF {count++} END {print count + 0}')
+					if [ "$instance_count" -ne 1 ]; then
+						failure_kind="multiple"
+						last_detail="Processes: $pids"
+					else
+						case " $pids " in
+							*" $reported_pid "*) return 0 ;;
+							*)
+								failure_kind="pid"
+								last_detail="Status PID: $reported_pid; processes: $pids"
+								;;
+						esac
+					fi
+				else
+					return 0
+				fi
+			fi
 		fi
-		case " $pids " in
-			*" $reported_pid "*) : ;;
-			*) fail "Luna status PID does not match the running process." "Status PID: $reported_pid" "Processes: $pids" "The previous Luna installation was restored when possible." ;;
-		esac
-	fi
+		attempt=$((attempt + 1))
+		if [ "$attempt" -lt "$verify_attempt_limit" ]; then
+			sleep "$verify_interval"
+		fi
+	done
+
+	case "$failure_kind" in
+		version)
+			fail "Luna started with an unexpected version." "$last_detail" "Last status: ${status_json:-unavailable}" "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err" "Inspect systemd with: journalctl --user -u mcpc-luna.service" ;;
+		pid)
+			fail "Luna status did not report the expected process." "$last_detail" "Last status: ${status_json:-unavailable}" "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err" "Inspect systemd with: journalctl --user -u mcpc-luna.service" ;;
+		multiple)
+			fail "Multiple Luna instances are running for this configuration." "$last_detail" "Config: $config" "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err" ;;
+		*)
+			fail "Luna instance did not become ready." "$last_detail" "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err" "Inspect systemd with: journalctl --user -u mcpc-luna.service" ;;
+	esac
 }
 
 download_file() {

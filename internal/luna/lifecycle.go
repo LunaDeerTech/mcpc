@@ -14,6 +14,8 @@ import (
 
 var ErrAlreadyRunning = errors.New("a Luna instance is already running for this configuration")
 
+const lifecycleStartupTimeout = 10 * time.Second
+
 // InstanceState is the small, human-readable status record written while a
 // Luna process owns its configuration lock. It deliberately contains no
 // credentials.
@@ -172,8 +174,17 @@ func Status(configPath, currentVersion string) (InstanceStatus, error) {
 	}
 	status.InstanceState = state
 	status.LockPath, status.StatePath = lockPath, statePath
-	if state.PID > 0 && processAlive(state.PID) && processMatches(state.PID, normalized) {
-		status.Running = true
+	if state.PID > 0 && processAlive(state.PID) {
+		if processMatches(state.PID, normalized) {
+			status.Running = true
+			return status, nil
+		}
+		// Keep a state record while the PID is still alive. Process command-line
+		// inspection can briefly fail while a service is starting, and removing
+		// the record here would turn the same instance into an unversioned legacy
+		// process on the next status check. A live but unconfirmed PID is not
+		// reported as running, so callers can retry without trusting an unrelated
+		// process.
 		return status, nil
 	}
 	// A process can disappear without running its cleanup path. Do not leave a
@@ -266,7 +277,7 @@ func Start(configPath, version, executable string) (int, error) {
 	// Run writes its state before making a network connection, so a short
 	// bounded wait gives callers a useful error for malformed binaries/configs
 	// without waiting for Terra to become reachable.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(lifecycleStartupTimeout)
 	for time.Now().Before(deadline) {
 		status, err = Status(configPath, version)
 		if err == nil && status.Running && status.PID == pid {

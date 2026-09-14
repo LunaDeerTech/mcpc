@@ -3,6 +3,7 @@ package terra
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,7 @@ func TestInstallScriptLifecycleOutputAndSafety(t *testing.T) {
 	artifactPath := filepath.Join(root, "artifact")
 	manifestPath := filepath.Join(root, "SHA256SUMS")
 	serviceLog := filepath.Join(root, "systemctl.log")
+	statusCountFile := filepath.Join(root, "status-count")
 	installerPath := filepath.Join(root, "install.sh")
 
 	for _, dir := range []string{home, binDir} {
@@ -100,7 +102,16 @@ case "${1:-}" in
     if [ "${TEST_START_FAIL:-0}" = "1" ]; then
       printf '{"running":false,"pid":0,"version":"VERSION"}\n'
     else
-      printf '{"running":true,"pid":1,"version":"VERSION"}\n'
+      count_file="${FAKE_STATUS_COUNT_FILE:-}"
+      count=0
+      if [ -n "$count_file" ] && [ -f "$count_file" ]; then count=$(cat "$count_file"); fi
+      count=$((count + 1))
+      if [ -n "$count_file" ]; then printf '%s\n' "$count" > "$count_file"; fi
+      if [ "$count" -le "${TEST_STATUS_UNKNOWN_COUNT:-0}" ]; then
+        printf '{"running":true,"pid":1,"version":""}\n'
+      else
+        printf '{"running":true,"pid":1,"version":"VERSION"}\n'
+      fi
     fi
     ;;
   *) exit 0 ;;
@@ -118,6 +129,7 @@ esac
 	}
 
 	failDaemonReload := false
+	statusUnknownCount := 0
 	runInstaller := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command("sh", append([]string{installerPath}, args...)...)
@@ -130,6 +142,8 @@ esac
 			"TEST_ARTIFACT="+artifactPath,
 			"TEST_MANIFEST="+manifestPath,
 			"TEST_SYSTEMCTL_LOG="+serviceLog,
+			"FAKE_STATUS_COUNT_FILE="+statusCountFile,
+			fmt.Sprintf("TEST_STATUS_UNKNOWN_COUNT=%d", statusUnknownCount),
 		)
 		if failDaemonReload {
 			cmd.Env = append(cmd.Env, "TEST_SYSTEMCTL_FAIL_DAEMON=1", "TEST_START_FAIL=1")
@@ -185,6 +199,20 @@ esac
 	if strings.Contains(upgradeOutput, "Registering Luna with Terra") {
 		t.Fatalf("upgrade without a token must not re-enroll Luna: %s", upgradeOutput)
 	}
+
+	statusUnknownCount = 3
+	if err := os.WriteFile(statusCountFile, []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeArtifact("0.5.1")
+	delayedOutput, err := runInstaller()
+	if err != nil {
+		t.Fatalf("systemd readiness race unexpectedly failed: %v\n%s", err, delayedOutput)
+	}
+	if !strings.Contains(delayedOutput, "Version: mcpc-luna 0.5.1") {
+		t.Fatalf("delayed readiness output is missing the installed version:\n%s", delayedOutput)
+	}
+	statusUnknownCount = 0
 
 	serviceCalls, err := os.ReadFile(serviceLog)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -160,6 +161,42 @@ func TestStaleStateDoesNotBlockNewInstance(t *testing.T) {
 	}
 	if err := instance.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStatusKeepsStateForLiveUnconfirmedPID(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("process identity inspection is Unix-specific")
+	}
+	config := filepath.Join(t.TempDir(), "config.json")
+	process := exec.Command("sleep", "30")
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = process.Process.Kill()
+		_ = process.Wait()
+	})
+	waitFor(t, 2*time.Second, func() bool { return processAlive(process.Process.Pid) })
+	normalized, _, statePath, err := lifecyclePaths(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeInstanceState(statePath, InstanceState{PID: process.Process.Pid, Version: "old", ConfigPath: normalized}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := Status(config, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Running {
+		t.Fatalf("unconfirmed process should not be reported as Luna: %#v", status)
+	}
+	if status.Version != "old" {
+		t.Fatalf("live state version was discarded: %#v", status)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("state file should be retained while PID is alive: %v", err)
 	}
 }
 

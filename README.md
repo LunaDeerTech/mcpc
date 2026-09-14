@@ -71,7 +71,20 @@ curl -fsSL https://mcpc.example.com/install.sh | sh -s -- --token '<one-time-tok
 
 It installs a user-level launchd service on macOS or a systemd user service on
 Linux. Re-running it without a token upgrades the binary while keeping the
-device identity and Luna ID.
+device identity and Luna ID. The installer stops older instances that use the
+same configuration before replacing the binary, then restarts exactly one
+instance. Linux hosts without a working systemd user manager use Luna's
+managed background mode instead; its detached process writes `luna.log` and
+`luna.err` beside the configuration.
+The installer reports success only after the new process and version are
+verified; failed upgrades restore the previous binary and service definition
+when available.
+
+Luna also exposes `start`, `stop`, and `status` commands for the configured
+instance. `status --json` reports the running PID, binary version, normalized
+configuration path, and state-file paths. Every `run` process holds an
+operating-system lock for its configuration, so starting the same Luna twice
+fails before it can open a second Terra connection.
 
 ## Publish the container image
 

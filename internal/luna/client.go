@@ -197,6 +197,11 @@ func (c *Client) Run(ctx context.Context) error {
 	if c == nil {
 		return errors.New("nil Luna client")
 	}
+	instance, err := acquireInstance(c.ConfigPath, c.Version)
+	if err != nil {
+		return err
+	}
+	defer instance.Close()
 	private, err := c.privateKey()
 	if err != nil {
 		return err

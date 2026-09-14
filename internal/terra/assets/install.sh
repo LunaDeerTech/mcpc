@@ -18,6 +18,23 @@ install_dir="${MCPC_LUNA_INSTALL_DIR:-$HOME/.local/bin}"
 step_total=6
 tmp=""
 manifest_tmp=""
+installer_lock=""
+binary_backup=""
+had_old_binary=0
+binary_installed=0
+service_descriptor=""
+service_descriptor_backup=""
+had_old_descriptor=0
+install_succeeded=0
+stop_failed=0
+runtime_version=""
+service_mode=""
+restore_mode=""
+config=""
+binary=""
+service_dir=""
+plist=""
+unit=""
 
 step() {
 	printf '\n[%s/%s] %s\n' "$1" "$step_total" "$2"
@@ -43,9 +60,211 @@ fail() {
 cleanup() {
 	[ -z "$tmp" ] || rm -f "$tmp"
 	[ -z "$manifest_tmp" ] || rm -f "$manifest_tmp"
+	if [ "$install_succeeded" -ne 1 ]; then
+		if [ -n "$service_mode" ] || [ "$binary_installed" -eq 1 ]; then
+			case "$service_mode" in
+				systemd) systemctl --user stop mcpc-luna.service >/dev/null 2>&1 || true ;;
+				launchd) [ -z "$plist" ] || launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true ;;
+				background) [ -z "$binary" ] || "$binary" stop --config "$config" >/dev/null 2>&1 || true ;;
+			esac
+			if [ -n "$config" ]; then
+				# The CLI stop command only knows about instances that have acquired the
+				# new lock. Re-enumerate legacy instances as a final cleanup guard.
+				pids=$(matching_pids)
+				if [ -n "$pids" ]; then
+					for pid in $pids; do
+						if pid_matches "$pid"; then
+							kill -TERM "$pid" >/dev/null 2>&1 || true
+						fi
+					done
+					sleep 1
+					pids=$(matching_pids)
+					if [ -n "$pids" ]; then
+						for pid in $pids; do
+							if pid_matches "$pid"; then
+								kill -KILL "$pid" >/dev/null 2>&1 || true
+							fi
+						done
+					fi
+				fi
+			fi
+			if [ "$had_old_binary" -eq 1 ] && [ -f "$binary_backup" ]; then
+				cp "$binary_backup" "$binary" >/dev/null 2>&1 || true
+				if [ "$had_old_descriptor" -eq 1 ] && [ -f "$service_descriptor_backup" ]; then
+					cp "$service_descriptor_backup" "$service_descriptor" >/dev/null 2>&1 || true
+				elif [ "$had_old_descriptor" -eq 0 ] && [ -n "$service_descriptor" ]; then
+					rm -f "$service_descriptor" >/dev/null 2>&1 || true
+				fi
+				if [ "$stop_failed" -eq 0 ]; then
+					case "$restore_mode" in
+						systemd)
+							systemctl --user daemon-reload >/dev/null 2>&1 || true
+							systemctl --user restart mcpc-luna.service >/dev/null 2>&1 || true
+							;;
+						launchd)
+							launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
+							;;
+						background)
+							restore_background_service || true
+							;;
+					esac
+				fi
+			elif [ "$binary_installed" -eq 1 ]; then
+				rm -f "$binary" >/dev/null 2>&1 || true
+				if [ "$had_old_descriptor" -eq 0 ] && [ -n "$service_descriptor" ]; then
+					rm -f "$service_descriptor" >/dev/null 2>&1 || true
+				fi
+			fi
+			[ -z "$service_descriptor_backup" ] || rm -f "$service_descriptor_backup" >/dev/null 2>&1 || true
+			[ -z "$binary_backup" ] || rm -f "$binary_backup" >/dev/null 2>&1 || true
+		fi
+	fi
+	if [ -n "$installer_lock" ]; then
+		rmdir "$installer_lock" >/dev/null 2>&1 || true
+	fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+matching_pids() {
+	# `command=` is available on both Linux procps and macOS ps. Match the
+	# complete run/config pair so another user's or another Luna identity's
+	# process is never terminated. Numeric UID avoids username-column truncation
+	# on systems whose login names exceed ps's default width.
+	current_uid=$(id -u)
+	ps -axo uid=,pid=,command= 2>/dev/null | awk -v self="$$" -v uid="$current_uid" -v config="$config" '
+		{
+			pair = "--config " config
+			equal = "--config=" config
+			pair_pos = index($0, pair)
+			equal_pos = index($0, equal)
+			pair_ok = pair_pos > 0 && (substr($0, pair_pos + length(pair), 1) == "" || substr($0, pair_pos + length(pair), 1) == " ")
+			equal_ok = equal_pos > 0 && (substr($0, equal_pos + length(equal), 1) == "" || substr($0, equal_pos + length(equal), 1) == " ")
+		}
+		$1 == uid && $2 != self && $2 ~ /^[0-9]+$/ && index($0, "mcpc-luna") > 0 && (index($0, " run ") > 0 || index($0, "mcpc-luna --config") > 0) && (pair_ok || equal_ok) { print $2 }
+	' || true
+}
+
+pid_matches() {
+	target=$1
+	matching_pids | awk -v target="$target" '$1 == target {found=1} END {exit found ? 0 : 1}'
+}
+
+stop_matching_instances() {
+	pids=$(matching_pids)
+	[ -z "$pids" ] && return 0
+	info "Stopping existing Luna instances: $pids"
+	for pid in $pids; do
+		if pid_matches "$pid"; then
+			kill -TERM "$pid" >/dev/null 2>&1 || true
+		fi
+	done
+	iteration=0
+	while [ "$iteration" -lt 100 ]; do
+		pids=$(matching_pids)
+		[ -z "$pids" ] && return 0
+		sleep 0.1
+		iteration=$((iteration + 1))
+	done
+	# Re-enumerate immediately before escalation. A PID that was reused by a
+	# different command is excluded by matching_pids and will not be killed.
+	pids=$(matching_pids)
+	if [ -n "$pids" ]; then
+		for pid in $pids; do
+			if pid_matches "$pid"; then
+				kill -KILL "$pid" >/dev/null 2>&1 || true
+			fi
+		done
+	fi
+	iteration=0
+	while [ "$iteration" -lt 20 ]; do
+		pids=$(matching_pids)
+		[ -z "$pids" ] && return 0
+		sleep 0.1
+		iteration=$((iteration + 1))
+	done
+	stop_failed=1
+	fail "Unable to stop all existing Luna instances." "Processes still matching $config: $pids"
+}
+
+systemd_user_available() {
+	[ "$os" = "linux" ] || return 1
+	command -v systemctl >/dev/null 2>&1 || return 1
+	# show-environment talks to the user manager without requiring a unit to
+	# exist. This distinguishes a real manager from a missing D-Bus session.
+	systemctl --user show-environment >/dev/null 2>&1
+}
+
+stop_service() {
+	case "$service_mode" in
+		systemd) systemctl --user stop mcpc-luna.service >/dev/null 2>&1 || true ;;
+		launchd) [ -z "$plist" ] || launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true ;;
+		background) : ;;
+	esac
+}
+
+backup_service_descriptor() {
+	service_descriptor=$1
+	service_descriptor_backup="$config_dir/mcpc-luna.service.backup.$$"
+	if [ -f "$service_descriptor" ]; then
+		had_old_descriptor=1
+		if ! cp "$service_descriptor" "$service_descriptor_backup"; then
+			fail "Unable to preserve the existing Luna service definition." "Service definition: $service_descriptor"
+		fi
+	fi
+}
+
+restore_background_service() {
+	# New Luna binaries expose `start`; older binaries only know `run`. Keep
+	# rollback compatible with an installation made before lifecycle commands.
+	if "$binary" start --config "$config" >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$binary" run --config "$config" >>"$config_dir/luna.log" 2>>"$config_dir/luna.err" </dev/null &
+	else
+		nohup "$binary" run --config "$config" >>"$config_dir/luna.log" 2>>"$config_dir/luna.err" </dev/null &
+	fi
+}
+
+start_background_service() {
+	info "Starting managed background Luna..."
+	if ! "$binary" start --config "$config"; then
+		fail "Unable to start the Luna background process." "Unable to restart the Luna service." "The systemd user manager is not available." "The previous Luna installation was restored when possible." "Binary: $binary" "Error log: $config_dir/luna.err"
+	fi
+	verify_running_instance
+	info "Managed background Luna is running"
+	service_status="mcpc-luna background (running)"
+}
+
+verify_running_instance() {
+	status_json=$("$binary" status --config "$config" --json 2>/dev/null || true)
+	if ! printf '%s' "$status_json" | grep -q '"running":true'; then
+		fail "Luna instance did not become ready." "Unable to restart the Luna service." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
+	fi
+	reported_version=$(printf '%s' "$status_json" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+	if [ "$reported_version" != "$runtime_version" ]; then
+		fail "Luna started with an unexpected version." "Expected: $runtime_version" "Reported: ${reported_version:-unknown}" "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
+	fi
+	reported_pid=$(printf '%s' "$status_json" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
+	if [ -z "$reported_pid" ]; then
+		fail "Luna status did not report a PID." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
+	fi
+	# A real status command validates the PID and command line itself. When
+	# process enumeration is available, also require exactly one matching Luna
+	# process and ensure it is the process reported by status.
+	pids=$(matching_pids)
+	if [ -n "$pids" ]; then
+		instance_count=$(printf '%s\n' "$pids" | awk 'NF {count++} END {print count + 0}')
+		if [ "$instance_count" -ne 1 ]; then
+			fail "Multiple Luna instances are running for this configuration." "Processes: $pids" "Config: $config" "The previous Luna installation was restored when possible."
+		fi
+		case " $pids " in
+			*" $reported_pid "*) : ;;
+			*) fail "Luna status PID does not match the running process." "Status PID: $reported_pid" "Processes: $pids" "The previous Luna installation was restored when possible." ;;
+		esac
+	fi
+}
 
 download_file() {
 	source_url=$1
@@ -102,11 +321,24 @@ info "Terra:    $terra_url"
 if ! mkdir -p "$install_dir" "$config_dir"; then
 	fail "Unable to create Luna installation directories." "Install directory: $install_dir" "Config directory: $config_dir"
 fi
+if ! config_dir=$(CDPATH= cd -P "$config_dir" && pwd); then
+	fail "Unable to resolve the Luna configuration directory." "Config directory: $config_dir"
+fi
 binary="$install_dir/mcpc-luna"
 tmp="$binary.tmp.$$"
 url="${terra_url%/}/downloads/luna/$os/$arch"
 manifest_tmp="$config_dir/SHA256SUMS.tmp.$$"
 manifest_url="${terra_url%/}/downloads/luna/manifest"
+config="$config_dir/config.json"
+installer_lock="$config_dir/install.lock"
+iteration=0
+while ! mkdir "$installer_lock" >/dev/null 2>&1; do
+	iteration=$((iteration + 1))
+	if [ "$iteration" -ge 30 ]; then
+		fail "Another Luna installation is already in progress." "Lock: $installer_lock"
+	fi
+	sleep 1
+done
 old_version=""
 if [ -x "$binary" ]; then
 	old_version=$("$binary" version 2>/dev/null || true)
@@ -155,15 +387,48 @@ elif [ "$old_version" = "$downloaded_version" ]; then
 else
 	info "Upgrade: $old_version -> $downloaded_version"
 fi
+step 4 "Configuring Luna"
+if [ -n "$token" ]; then
+	:
+elif [ -f "$config" ]; then
+	info "Existing configuration found"
+	info "Keeping existing Luna identity"
+else
+	fail "No existing Luna configuration was found." "Pass --token for first enrollment."
+fi
+
+if [ "$os" = "darwin" ]; then
+	service_mode=launchd
+	service_dir="$HOME/Library/LaunchAgents"
+	plist="$service_dir/com.lunadeertech.mcpc-luna.plist"
+elif systemd_user_available; then
+	service_mode=systemd
+	service_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+	unit="$service_dir/mcpc-luna.service"
+else
+	service_mode=background
+fi
+restore_mode=$service_mode
+info "Service mode: $service_mode"
+if [ -x "$binary" ]; then
+	binary_backup="$config_dir/mcpc-luna.binary.backup.$$"
+	if ! cp "$binary" "$binary_backup"; then
+		fail "Unable to preserve the existing Luna binary." "Binary: $binary"
+	fi
+	had_old_binary=1
+fi
+stop_service
+stop_matching_instances
+
 if ! mv "$tmp" "$binary"; then
 	fail "Unable to install the verified Luna binary." "Destination: $binary"
 fi
 tmp=""
+binary_installed=1
 installed_version=$downloaded_version
+runtime_version=$(printf '%s' "$installed_version" | sed 's/^mcpc-luna[[:space:]]*//')
 info "Binary installed at $binary"
 
-config="$config_dir/config.json"
-step 4 "Configuring Luna"
 if [ -n "$token" ]; then
 	info "Registering Luna with Terra..."
 	if enroll_output=$("$binary" enroll --terra "$terra_url" --token "$token" --config "$config" 2>&1); then
@@ -172,23 +437,17 @@ if [ -n "$token" ]; then
 		printf '%s\n' "$enroll_output" | sed 's/^/       /' >&2
 		fail "Unable to register Luna with Terra."
 	fi
-elif [ -f "$config" ]; then
-	info "Existing configuration found"
-	info "Keeping existing Luna identity"
-else
-	fail "No existing Luna configuration was found." "Pass --token for first enrollment."
 fi
 
 step 5 "Installing service"
-if [ "$os" = darwin ]; then
+if [ "$service_mode" = launchd ]; then
 	if ! command -v launchctl >/dev/null 2>&1; then
-		fail "Unable to install the Luna service." "launchctl was not found." "Luna binary is installed at: $binary"
+		fail "Unable to install the Luna service." "launchctl was not found." "The previous Luna installation was restored when possible."
 	fi
-	service_dir="$HOME/Library/LaunchAgents"
 	if ! mkdir -p "$service_dir"; then
 		fail "Unable to create the LaunchAgents directory." "Directory: $service_dir"
 	fi
-	plist="$service_dir/com.lunadeertech.mcpc-luna.plist"
+	backup_service_descriptor "$plist"
 	cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -203,22 +462,22 @@ EOF
 	info "Reloading launchd service..."
 	launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
 	if ! launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1; then
-		fail "Unable to start the Luna service." "Luna binary is installed at: $binary" "Error log: $config_dir/luna.err"
+		fail "Unable to start the Luna service." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
 	fi
 	if ! launchctl print "gui/$(id -u)/com.lunadeertech.mcpc-luna" >/dev/null 2>&1; then
-		fail "Luna service was installed but could not be confirmed in launchd." "Error log: $config_dir/luna.err"
+		fail "Luna service was installed but could not be confirmed in launchd." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
 	fi
+	verify_running_instance
 	info "Luna launchd service is loaded"
 	service_status="com.lunadeertech.mcpc-luna (loaded)"
+
+elif [ "$service_mode" = background ]; then
+	start_background_service
 else
-	if ! command -v systemctl >/dev/null 2>&1; then
-		fail "Unable to install the Luna service." "systemctl was not found." "Luna binary is installed at: $binary" "Run manually with: $binary run --config $config"
-	fi
-	service_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 	if ! mkdir -p "$service_dir"; then
 		fail "Unable to create the systemd user directory." "Directory: $service_dir"
 	fi
-	unit="$service_dir/mcpc-luna.service"
+	backup_service_descriptor "$unit"
 	cat > "$unit" <<EOF
 [Unit]
 Description=MCPC Luna reverse agent
@@ -234,21 +493,44 @@ WantedBy=default.target
 EOF
 	info "Reloading systemd user service..."
 	if ! systemctl --user daemon-reload >/dev/null 2>&1; then
-		fail "Unable to restart the Luna service." "The systemd user manager is not available." "Luna binary has been installed successfully:" "$binary" "Run manually with: $binary run --config $config"
+		info "The systemd user manager is unavailable; falling back to a managed background process."
+		systemctl --user stop mcpc-luna.service >/dev/null 2>&1 || true
+		systemctl --user disable mcpc-luna.service >/dev/null 2>&1 || true
+		stop_matching_instances
+		service_mode=background
+		start_background_service
+	else
+		info "Enabling mcpc-luna.service..."
+		if ! systemctl --user enable mcpc-luna.service >/dev/null 2>&1; then
+			info "The systemd user manager could not enable the service; falling back to a managed background process."
+			systemctl --user stop mcpc-luna.service >/dev/null 2>&1 || true
+			systemctl --user disable mcpc-luna.service >/dev/null 2>&1 || true
+			stop_matching_instances
+			service_mode=background
+			start_background_service
+		else
+			info "Restarting mcpc-luna.service..."
+			if ! systemctl --user restart mcpc-luna.service >/dev/null 2>&1; then
+				info "The systemd user manager could not start the service; falling back to a managed background process."
+				systemctl --user stop mcpc-luna.service >/dev/null 2>&1 || true
+				systemctl --user disable mcpc-luna.service >/dev/null 2>&1 || true
+				stop_matching_instances
+				service_mode=background
+				start_background_service
+			elif ! systemctl --user is-active --quiet mcpc-luna.service; then
+				info "mcpc-luna.service did not become active; falling back to a managed background process."
+				systemctl --user stop mcpc-luna.service >/dev/null 2>&1 || true
+				systemctl --user disable mcpc-luna.service >/dev/null 2>&1 || true
+				stop_matching_instances
+				service_mode=background
+				start_background_service
+			else
+				verify_running_instance
+				info "mcpc-luna.service is running"
+				service_status="mcpc-luna.service (running)"
+			fi
+		fi
 	fi
-	info "Enabling mcpc-luna.service..."
-	if ! systemctl --user enable mcpc-luna.service >/dev/null 2>&1; then
-		fail "Unable to enable mcpc-luna.service." "Luna binary is installed at: $binary"
-	fi
-	info "Restarting mcpc-luna.service..."
-	if ! systemctl --user restart mcpc-luna.service >/dev/null 2>&1; then
-		fail "Unable to restart mcpc-luna.service." "Luna binary is installed at: $binary" "Inspect logs with: journalctl --user -u mcpc-luna.service"
-	fi
-	if ! systemctl --user is-active --quiet mcpc-luna.service; then
-		fail "mcpc-luna.service did not become active after restart." "Inspect logs with: journalctl --user -u mcpc-luna.service"
-	fi
-	info "mcpc-luna.service is running"
-	service_status="mcpc-luna.service (running)"
 fi
 
 step 6 "Installation complete"
@@ -256,4 +538,13 @@ info "Version: $installed_version"
 info "Binary:  $binary"
 info "Config:  $config"
 info "Service: $service_status"
+install_succeeded=1
+if [ -n "$binary_backup" ]; then
+	rm -f "$binary_backup" || true
+fi
+binary_backup=""
+if [ -n "$service_descriptor_backup" ]; then
+	rm -f "$service_descriptor_backup" || true
+fi
+service_descriptor_backup=""
 printf '\n'

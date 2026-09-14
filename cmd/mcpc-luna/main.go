@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -16,13 +17,19 @@ var version = "0.4.2"
 func main() {
 	command := "run"
 	args := os.Args[1:]
-	if len(args) > 0 && (args[0] == "run" || args[0] == "enroll" || args[0] == "version") {
+	if len(args) > 0 && (args[0] == "run" || args[0] == "start" || args[0] == "stop" || args[0] == "status" || args[0] == "enroll" || args[0] == "version") {
 		command, args = args[0], args[1:]
 	}
 	var err error
 	switch command {
 	case "enroll":
 		err = enroll(args)
+	case "start":
+		err = start(args)
+	case "stop":
+		err = stop(args)
+	case "status":
+		err = status(args)
 	case "version":
 		fmt.Println("mcpc-luna " + version)
 		return
@@ -33,6 +40,70 @@ func main() {
 		fmt.Fprintln(os.Stderr, "mcpc-luna:", err)
 		os.Exit(1)
 	}
+}
+
+func configFlag(name string) (*flag.FlagSet, *string) {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	return flags, flags.String("config", luna.DefaultConfigPath(), "configuration file")
+}
+
+func start(args []string) error {
+	flags, configPath := configFlag("start")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	pid, err := luna.Start(*configPath, version, executable)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Luna started (pid %d)\n", pid)
+	return nil
+}
+
+func stop(args []string) error {
+	flags, configPath := configFlag("stop")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if err := luna.Stop(*configPath); err != nil {
+		return err
+	}
+	fmt.Println("Luna stopped")
+	return nil
+}
+
+func status(args []string) error {
+	flags, configPath := configFlag("status")
+	jsonOutput := flags.Bool("json", false, "write machine-readable JSON")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	state, err := luna.Status(*configPath, version)
+	if err != nil {
+		return err
+	}
+	if *jsonOutput {
+		data, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	}
+	if state.Running {
+		runningVersion := state.Version
+		if runningVersion == "" {
+			runningVersion = "unknown"
+		}
+		fmt.Printf("Luna running (pid %d, version %s)\n", state.PID, runningVersion)
+	} else {
+		fmt.Println("Luna stopped")
+	}
+	return nil
 }
 
 func enroll(args []string) error {

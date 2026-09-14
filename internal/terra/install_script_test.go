@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInstallScriptLifecycleOutputAndSafety(t *testing.T) {
@@ -92,6 +93,16 @@ case "${1:-}" in
     printf '{"luna_id":"test-luna"}\n' > "$config"
     echo "enrolled Luna Test Luna (test-luna), config saved to $config"
     ;;
+  start)
+    if [ "${TEST_START_FAIL:-0}" = "1" ]; then exit 1; fi
+    ;;
+  status)
+    if [ "${TEST_START_FAIL:-0}" = "1" ]; then
+      printf '{"running":false,"pid":0,"version":"VERSION"}\n'
+    else
+      printf '{"running":true,"pid":1,"version":"VERSION"}\n'
+    fi
+    ;;
   *) exit 0 ;;
 esac
 `
@@ -121,7 +132,7 @@ esac
 			"TEST_SYSTEMCTL_LOG="+serviceLog,
 		)
 		if failDaemonReload {
-			cmd.Env = append(cmd.Env, "TEST_SYSTEMCTL_FAIL_DAEMON=1")
+			cmd.Env = append(cmd.Env, "TEST_SYSTEMCTL_FAIL_DAEMON=1", "TEST_START_FAIL=1")
 		}
 		output, err := cmd.CombinedOutput()
 		return string(output), err
@@ -200,12 +211,14 @@ esac
 	for _, required := range []string{
 		"Unable to restart the Luna service.",
 		"The systemd user manager is not available.",
-		"Luna binary has been installed successfully:",
-		"Run manually with:",
+		"The previous Luna installation was restored when possible.",
 	} {
 		if !strings.Contains(serviceFailureOutput, required) {
 			t.Fatalf("systemd failure output is missing %q:\n%s", required, serviceFailureOutput)
 		}
+	}
+	if strings.Contains(serviceFailureOutput, "Run manually with:") || strings.Contains(serviceFailureOutput, "Luna binary has been installed successfully:") {
+		t.Fatalf("failed upgrade should not report an unverified binary as installed:\n%s", serviceFailureOutput)
 	}
 	if strings.Contains(serviceFailureOutput, "raw dbus failure") {
 		t.Fatalf("installer exposed the raw systemctl error instead of its actionable message:\n%s", serviceFailureOutput)
@@ -245,5 +258,104 @@ esac
 				t.Fatalf("installer left temporary file behind after failure: %s", filepath.Join(dir, entry.Name()))
 			}
 		}
+	}
+}
+
+func TestInstallScriptFallsBackWhenSystemdUserManagerIsUnavailable(t *testing.T) {
+	data, err := embeddedInstallScript.ReadFile("assets/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	binDir := filepath.Join(root, "fake-bin")
+	installDir := filepath.Join(home, ".local", "bin")
+	configDir := filepath.Join(home, ".config", "mcpc-luna")
+	artifactPath := filepath.Join(root, "artifact")
+	manifestPath := filepath.Join(root, "SHA256SUMS")
+	installerPath := filepath.Join(root, "install.sh")
+	for _, dir := range []string{home, binDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(installerPath, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExecutable("uname", "#!/bin/sh\ncase \"$1\" in\n  -s) echo Linux ;;\n  -m) echo x86_64 ;;\n  *) exit 1 ;;\nesac\n")
+	writeExecutable("curl", "#!/bin/sh\nout=\"\"\nurl=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=$2; shift 2 ;;\n    -*) shift ;;\n    *) url=$1; shift ;;\n  esac\ndone\ncase \"$url\" in\n  */manifest) cp \"$TEST_MANIFEST\" \"$out\" ;;\n  *) cp \"$TEST_ARTIFACT\" \"$out\" ;;\nesac\n")
+	writeExecutable("systemctl", "#!/bin/sh\ncase \"$*\" in\n  \"--user show-environment\") [ \"${TEST_SYSTEMD_MANAGER:-0}\" = \"1\" ] || exit 1 ;;\n  \"--user daemon-reload\") [ \"${TEST_SYSTEMD_FAIL_DAEMON:-0}\" = \"1\" ] && exit 1 ;;\nesac\nexit 0\n")
+	artifact := "#!/bin/sh\ncommand_name=\"$1\"\nconfig=\"$FAKE_CONFIG\"\ncase \"$command_name\" in\n  version) echo \"mcpc-luna 0.8.0\" ;;\n  enroll) mkdir -p \"$(dirname \"$config\")\"; printf '{\\\"luna_id\\\":\\\"fallback-luna\\\",\\\"terra_url\\\":\\\"https://terra.test\\\",\\\"private_key\\\":\\\"test\\\"}\\n' > \"$config\" ;;\n  start) printf '%s\\n' started > \"$config.started\" ;;\n  status) if [ -f \"$config.started\" ]; then printf '{\\\"running\\\":true,\\\"pid\\\":1,\\\"version\\\":\\\"0.8.0\\\"}\\n'; else printf '{\\\"running\\\":false,\\\"pid\\\":0,\\\"version\\\":\\\"0.8.0\\\"}\\n'; fi ;;\n  stop) rm -f \"$config.started\" ;;\nesac\n"
+	if err := os.WriteFile(artifactPath, []byte(artifact), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(artifact))
+	if err := os.WriteFile(manifestPath, []byte(hex.EncodeToString(sum[:])+"  mcpc-luna-linux-amd64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalConfigDir, err := filepath.EvalSymlinks(configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(root, "mcpc-luna-legacy")
+	if err := os.WriteFile(legacyPath, []byte("#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile :; do sleep 0.1; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyProcess := exec.Command(legacyPath, "run", "--config", filepath.Join(canonicalConfigDir, "config.json"))
+	if err := legacyProcess.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = legacyProcess.Process.Kill()
+		_ = legacyProcess.Wait()
+	})
+	runInstaller := func(args []string, extraEnv ...string) (string, error) {
+		cmd := exec.Command("sh", append([]string{installerPath}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"HOME="+home,
+			"MCPC_TERRA_URL=https://terra.test",
+			"MCPC_LUNA_INSTALL_DIR="+installDir,
+			"MCPC_LUNA_CONFIG_DIR="+configDir,
+			"FAKE_CONFIG="+filepath.Join(configDir, "config.json"),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"TEST_ARTIFACT="+artifactPath,
+			"TEST_MANIFEST="+manifestPath,
+		)
+		cmd.Env = append(cmd.Env, extraEnv...)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
+	}
+	output, err := runInstaller([]string{"--token", "fallback-token"})
+	if err != nil {
+		t.Fatalf("fallback install failed: %v\n%s", err, output)
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- legacyProcess.Wait() }()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("legacy Luna process was not stopped by the installer")
+	}
+	if !strings.Contains(string(output), "Service mode: background") || !strings.Contains(string(output), "mcpc-luna background (running)") {
+		t.Fatalf("fallback mode was not reported:\n%s", output)
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "config.json.started")); err != nil {
+		t.Fatalf("background controller was not started: %v", err)
+	}
+	operationOutput, err := runInstaller(nil, "TEST_SYSTEMD_MANAGER=1", "TEST_SYSTEMD_FAIL_DAEMON=1")
+	if err != nil {
+		t.Fatalf("fallback after systemd operation failure failed: %v\n%s", err, operationOutput)
+	}
+	if !strings.Contains(operationOutput, "falling back to a managed background process") || !strings.Contains(operationOutput, "Service: mcpc-luna background (running)") {
+		t.Fatalf("systemd operation fallback was not reported:\n%s", operationOutput)
 	}
 }

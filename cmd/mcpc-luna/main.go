@@ -12,7 +12,7 @@ import (
 	"github.com/LunaDeerTech/mcpc/internal/luna"
 )
 
-var version = "0.4.4"
+var version = "0.4.5"
 
 func main() {
 	command := "run"

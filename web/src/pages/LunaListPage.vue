@@ -142,7 +142,7 @@ async function submit() {
                       class="table-primary"
                       :to="`/lunas/${luna.id}`"
                       >{{ luna.name }}</RouterLink
-                    ><InlineCopyValue :value="luna.id" />
+                    ><InlineCopyValue class="luna-id-value" :value="luna.id" />
                   </div>
                 </div>
               </td>

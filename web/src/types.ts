@@ -64,6 +64,14 @@ export interface Tunnel {
   status: "active" | "offline" | "expired" | "closed";
 }
 
+export interface TunnelPage {
+  items: Tunnel[];
+  page: number;
+  page_size: number;
+  total: number;
+  has_next: boolean;
+}
+
 export type AuditCategory =
   | "business"
   | "handshake"

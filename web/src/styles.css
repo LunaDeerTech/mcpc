@@ -612,6 +612,13 @@ select:disabled {
 .project-id-actions {
   margin-top: 4px;
 }
+.luna-table .resource-main > .luna-id-value {
+  display: flex;
+  width: 100%;
+}
+.luna-table .luna-id-value .inline-copy-code {
+  flex: 1;
+}
 .overview-status {
   display: flex;
   align-items: flex-end;
@@ -1043,10 +1050,73 @@ select:disabled {
   flex-wrap: wrap;
   margin-top: 12px;
 }
-.bearer-panel > small {
+.connection-panel {
+  padding: 18px 20px 20px;
+}
+.connection-panel-heading {
+  align-items: center;
+}
+.connection-panel-heading h2 {
+  font-size: 15px;
+}
+.connection-panel-heading > div {
+  min-width: 0;
+}
+.connection-panel-heading > div > p {
+  max-width: 560px;
+}
+.connection-mode-toggle {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.connection-mode-body {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid #d3e3f7;
+}
+.connection-field-label {
   display: block;
   color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+.connection-description {
+  max-width: 760px;
+  margin: 8px 0 14px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+.connection-endpoint {
+  padding: 11px 13px;
+  border: 1px solid #d3e3f7;
+  border-radius: 10px;
+  background: #fff;
+  min-width: 0;
+}
+.connection-endpoint .endpoint-value-row {
+  margin-top: 5px;
+}
+.connection-endpoint .endpoint-value-row > code {
+  color: #175cd3;
+}
+.connection-token-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
   margin-top: 10px;
+}
+.connection-created-at {
+  display: block;
+  margin-top: 0;
+  color: var(--muted);
+}
+.connection-note {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
 }
 .token-usage {
   padding: 10px 12px;
@@ -1790,6 +1860,25 @@ select:disabled {
 .mounts-table th:nth-child(4) {
   width: 190px;
 }
+.tunnels-table th:nth-child(1) {
+  width: 38%;
+}
+.tunnels-table th:nth-child(2) {
+  width: 14%;
+}
+.tunnels-table th:nth-child(3) {
+  width: 21%;
+}
+.tunnels-table th:nth-child(4) {
+  width: 17%;
+}
+.tunnels-table th:nth-child(5) {
+  width: 10%;
+}
+.tunnel-address {
+  display: block;
+  overflow-wrap: anywhere;
+}
 .audit-table th:nth-child(1) {
   width: 15%;
 }
@@ -2120,6 +2209,12 @@ select:disabled {
   .mounts-table tr {
     grid-template-areas: "name name" "status permissions" "action action";
   }
+  .tunnels-table tr {
+    grid-template-areas: "name status" "target target" "time action";
+  }
+  .tunnels-table .tunnel-target-cell {
+    grid-area: target;
+  }
   .audit-table tr {
     grid-template-areas:
       "time status"
@@ -2210,11 +2305,25 @@ select:disabled {
   .endpoint-panel {
     padding: 16px;
   }
+  .connection-panel {
+    padding: 16px;
+  }
   .endpoint-heading {
     flex-wrap: wrap;
   }
   .endpoint-heading .status-badge {
     margin-left: auto;
+  }
+  .connection-panel-heading {
+    align-items: stretch;
+  }
+  .connection-mode-toggle {
+    width: 100%;
+    justify-content: center;
+  }
+  .connection-mode-body {
+    margin-top: 14px;
+    padding-top: 14px;
   }
   .value-field {
     flex-wrap: wrap;

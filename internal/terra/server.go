@@ -349,6 +349,8 @@ func (s *Server) routes() http.Handler {
 		api.Post("/projects/{project_id}/mounts/{mount_id}/delete", s.deleteMount)
 		api.Get("/projects/{project_id}/tunnels", s.listProjectTunnels)
 		api.Delete("/projects/{project_id}/tunnels/{tunnel_id}", s.closeProjectTunnel)
+		api.Delete("/projects/{project_id}/tunnels/{tunnel_id}/delete", s.deleteProjectTunnel)
+		api.Post("/projects/{project_id}/tunnels/{tunnel_id}/delete", s.deleteProjectTunnel)
 		api.Get("/audit", s.listAudit)
 	})
 

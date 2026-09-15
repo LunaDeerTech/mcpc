@@ -12,7 +12,7 @@ import type {
   Overview,
   Project,
   SessionResult,
-  Tunnel,
+  TunnelPage,
 } from "./types";
 
 export class APIError extends Error {
@@ -188,14 +188,21 @@ export const deleteMount = (projectId: string, mountId: string) =>
   api<{ deleted: boolean }>(`/api/v1/projects/${projectId}/mounts/${mountId}`, {
     method: "DELETE",
   });
-export const listTunnels = (projectId: string) =>
-  api<Tunnel[]>(`/api/v1/projects/${projectId}/tunnels`);
+export const listTunnels = (projectId: string, page = 1) =>
+  api<TunnelPage>(
+    `/api/v1/projects/${projectId}/tunnels?page=${encodeURIComponent(page)}`,
+  );
 export const closeTunnel = (projectId: string, tunnelId: string) =>
   api<{ closed: boolean }>(
     `/api/v1/projects/${projectId}/tunnels/${tunnelId}`,
     {
       method: "DELETE",
     },
+  );
+export const deleteTunnel = (projectId: string, tunnelId: string) =>
+  api<{ deleted: boolean }>(
+    `/api/v1/projects/${projectId}/tunnels/${tunnelId}/delete`,
+    { method: "DELETE" },
   );
 
 export function listAuditEvents(

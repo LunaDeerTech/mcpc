@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import {
+  ChevronLeft,
+  ChevronRight,
   FolderKanban,
   Plus,
   MoreHorizontal,
@@ -26,8 +28,9 @@ import {
   browseLuna,
   listTunnels,
   closeTunnel,
+  deleteTunnel,
 } from "../api";
-import type { MCPTokenResult, Mount, DirectoryResult } from "../types";
+import type { MCPTokenResult, Mount, DirectoryResult, Tunnel } from "../types";
 import { usePageData } from "../composables/pageData";
 import {
   initialPermissions,
@@ -57,17 +60,31 @@ const route = useRoute(),
   { show } = useToast();
 const id = computed(() => String(route.params.id));
 const { data, loading, error, updated, refresh } = usePageData(async () => {
-  const [projects, mounts, lunas, tunnels, mcpToken] = await Promise.all([
+  const [projects, mounts, lunas, mcpToken] = await Promise.all([
     listProjects(),
     listMounts(id.value),
     listLunas(),
-    listTunnels(id.value),
     getMCPToken(id.value),
   ]);
   const project = projects.find((p) => p.id === id.value);
   if (!project) throw new APIError("项目不存在", "NOT_FOUND", 404);
-  return { project, mounts, lunas, tunnels, mcpToken };
+  return { project, mounts, lunas, mcpToken };
 }, id);
+const tunnelPage = ref(1),
+  tunnelKey = computed(() => `${id.value}|${tunnelPage.value}`);
+const {
+  data: tunnelData,
+  loading: tunnelLoading,
+  error: tunnelError,
+  updated: tunnelUpdated,
+  refresh: refreshTunnels,
+} = usePageData(() => listTunnels(id.value, tunnelPage.value), tunnelKey);
+watch(id, () => {
+  if (tunnelPage.value !== 1) tunnelPage.value = 1;
+});
+async function refreshAll() {
+  await Promise.all([refresh(), refreshTunnels()]);
+}
 const online = computed(
     () => data.value?.lunas.filter((l) => l.online && !l.revoked) || [],
   ),
@@ -176,16 +193,15 @@ const editMount = ref<Mount | null>(null),
   editError = ref(""),
   editBusy = ref(false),
   removeOpen = ref(false);
-const editChanged = computed(
-  () =>
-    Boolean(
-      editMount.value &&
-        (editAlias.value !== editMount.value.alias ||
-          editDescription.value !== editMount.value.description ||
-          (["read", "write", "execute", "http_fetch", "tunnel"] as const).some(
-            (k) => editPermissions.value[k] !== editMount.value![k],
-          )),
-    ),
+const editChanged = computed(() =>
+  Boolean(
+    editMount.value &&
+    (editAlias.value !== editMount.value.alias ||
+      editDescription.value !== editMount.value.description ||
+      (["read", "write", "execute", "http_fetch", "tunnel"] as const).some(
+        (k) => editPermissions.value[k] !== editMount.value![k],
+      )),
+  ),
 );
 function openEdit(m: Mount) {
   editMount.value = m;
@@ -287,6 +303,7 @@ const tokenModalOpen = ref(false),
   tokenResult = ref<MCPTokenResult | null>(null),
   tokenError = ref(""),
   tokenBusy = ref(false),
+  connectionMode = ref<"bearer" | "oauth">("bearer"),
   tokenModalTitle = computed(() =>
     tokenResult.value
       ? "Bearer 令牌已生成"
@@ -294,6 +311,9 @@ const tokenModalOpen = ref(false),
         ? "轮换 Bearer 令牌"
         : "生成 Bearer 令牌",
   );
+function toggleConnectionMode() {
+  connectionMode.value = connectionMode.value === "bearer" ? "oauth" : "bearer";
+}
 function openTokenModal() {
   tokenResult.value = null;
   tokenError.value = "";
@@ -372,18 +392,79 @@ function closeBrowse() {
   result.value = null;
   browseBusy.value = false;
 }
-const closingTunnel = ref("");
+const closingTunnel = ref(""),
+  deletingTunnel = ref(""),
+  deleteTunnelTarget = ref<Tunnel | null>(null),
+  tunnelDeleteError = ref("");
+const tunnelActionBusy = computed(() =>
+  Boolean(closingTunnel.value || deletingTunnel.value),
+);
+function tunnelStatus(tunnel: Tunnel) {
+  return {
+    label:
+      tunnel.status === "active"
+        ? "可访问"
+        : tunnel.status === "offline"
+          ? "Luna 离线"
+          : tunnel.status === "expired"
+            ? "已过期"
+            : "已关闭",
+    tone:
+      tunnel.status === "active"
+        ? ("success" as const)
+        : tunnel.status === "offline"
+          ? ("neutral" as const)
+          : ("danger" as const),
+  };
+}
 async function closePublicTunnel(tunnelId: string) {
-  if (closingTunnel.value) return;
+  if (tunnelActionBusy.value) return;
   closingTunnel.value = tunnelId;
   try {
     await closeTunnel(id.value, tunnelId);
     show("公网隧道已关闭", "success");
-    await refresh();
+    await refreshTunnels();
   } catch (cause) {
     show(cause instanceof Error ? cause.message : "关闭隧道失败", "danger");
   } finally {
     closingTunnel.value = "";
+  }
+}
+function openDeleteTunnel(tunnel: Tunnel) {
+  if (tunnelActionBusy.value) return;
+  tunnelDeleteError.value = "";
+  deleteTunnelTarget.value = tunnel;
+}
+function closeDeleteTunnel() {
+  if (deletingTunnel.value) return;
+  deleteTunnelTarget.value = null;
+  tunnelDeleteError.value = "";
+}
+async function destroyTunnel() {
+  const target = deleteTunnelTarget.value;
+  if (!target || tunnelActionBusy.value) return;
+  deletingTunnel.value = target.tunnel_id;
+  tunnelDeleteError.value = "";
+  try {
+    await deleteTunnel(id.value, target.tunnel_id);
+    deleteTunnelTarget.value = null;
+    show("公网隧道已删除", "success");
+    await refreshTunnels();
+    if (
+      tunnelData.value &&
+      tunnelPage.value > 1 &&
+      tunnelData.value.items.length === 0
+    ) {
+      tunnelPage.value = Math.max(
+        1,
+        Math.ceil(tunnelData.value.total / tunnelData.value.page_size),
+      );
+    }
+  } catch (cause) {
+    tunnelDeleteError.value =
+      cause instanceof Error ? cause.message : "删除隧道失败，请重试。";
+  } finally {
+    deletingTunnel.value = "";
   }
 }
 </script>
@@ -396,9 +477,8 @@ async function closePublicTunnel(tunnelId: string) {
       ><template #icon
         ><span class="resource-icon purple"
           ><FolderKanban :size="22" /></span></template
-      ><template v-if="data" #subtitle
-        ><InlineCopyValue :value="id" /></template
-      ><RefreshButton :loading="loading" @click="refresh()" />
+      ><template v-if="data" #subtitle><InlineCopyValue :value="id" /></template
+      ><RefreshButton :loading="loading || tunnelLoading" @click="refreshAll" />
       <details
         v-if="data"
         ref="menu"
@@ -436,52 +516,80 @@ async function closePublicTunnel(tunnelId: string) {
       :error="error"
       :has-data="Boolean(data)"
       :updated="updated"
-      @retry="refresh()"
+      @retry="refreshAll"
     />
     <template v-if="data"
-      ><section class="endpoint-panel">
-        <h2>项目 MCP 地址</h2>
-        <div class="endpoint-value-row">
-          <code>{{ data.project.mcp_url }}</code>
-          <InlineCopyValue
-            class="endpoint-copy-action"
-            :value="data.project.mcp_url"
-            copy-label="复制地址"
-            copied-label="已复制"
-          />
-        </div>
-      </section>
-      <section class="endpoint-panel bearer-panel">
-        <div class="endpoint-heading">
+      ><section class="endpoint-panel connection-panel">
+        <div class="endpoint-heading connection-panel-heading">
           <div>
-            <h2>Bearer 连接令牌</h2>
-            <p>用于支持固定 Bearer/API key 认证的 MCP 客户端。</p>
+            <h2>
+              配置客户端连接（{{
+                connectionMode === "bearer" ? "Bearer" : "OAuth"
+              }}）
+            </h2>
+            <p>根据客户端支持的认证方式选择连接配置。</p>
           </div>
-        <StatusBadge
-            v-if="data.mcpToken.active"
-            label="已启用"
-            tone="success"
-          />
-        </div>
-        <p class="endpoint-help">
-          在客户端粘贴上面的 MCP 地址并选择 Bearer/API key。令牌只在生成或轮换后显示一次；刷新页面后不会再次显示明文。
-        </p>
-        <div class="endpoint-actions">
-          <button class="button primary" @click="openTokenModal">
-            <KeyRound :size="17" />
-            {{ data.mcpToken.active ? "轮换令牌" : "生成令牌" }}
-          </button>
           <button
-            v-if="data.mcpToken.active"
-            class="button danger small"
-            @click="openTokenRevoke"
+            class="button secondary small connection-mode-toggle"
+            type="button"
+            :aria-pressed="connectionMode === 'oauth'"
+            @click="toggleConnectionMode"
           >
-            撤销令牌
+            {{
+              connectionMode === "bearer"
+                ? "使用 OAuth 连接"
+                : "使用 Bearer Token 连接"
+            }}
           </button>
         </div>
-        <small v-if="data.mcpToken.active && data.mcpToken.created_at">
-          创建于 {{ dateTime(data.mcpToken.created_at) }}
-        </small>
+        <div class="connection-mode-body">
+          <p class="connection-description">
+            {{
+              connectionMode === "bearer"
+                ? "适用于支持固定 Authorization: Bearer 请求头或 Bearer/API key 字段的 MCP 客户端。"
+                : "适用于支持 OAuth 2.1/PKCE 的 MCP 客户端。客户端会通过项目 MCP 地址自动发现授权端点并完成登录授权，无需手动填写令牌。"
+            }}
+          </p>
+          <div class="connection-endpoint">
+            <span class="connection-field-label">项目 MCP 地址</span>
+            <div class="endpoint-value-row">
+              <code>{{ data.project.mcp_url }}</code>
+              <InlineCopyValue
+                class="endpoint-copy-action"
+                :value="data.project.mcp_url"
+                copy-label="复制地址"
+                copied-label="已复制"
+              />
+            </div>
+          </div>
+          <template v-if="connectionMode === 'bearer'">
+            <div class="endpoint-actions">
+              <button class="button primary" @click="openTokenModal">
+                <KeyRound :size="17" />
+                {{ data.mcpToken.active ? "轮换令牌" : "生成令牌" }}
+              </button>
+              <button
+                v-if="data.mcpToken.active"
+                class="button danger small"
+                @click="openTokenRevoke"
+              >
+                撤销令牌
+              </button>
+            </div>
+            <div v-if="data.mcpToken.active" class="connection-token-meta">
+              <StatusBadge label="Bearer token 已启用" tone="success" />
+              <small
+                v-if="data.mcpToken.created_at"
+                class="connection-created-at"
+              >
+                令牌生成于 {{ dateTime(data.mcpToken.created_at) }}
+              </small>
+            </div>
+            <p v-else class="connection-note">
+              尚未生成 Bearer token；点击“生成令牌”后，将在确认窗口中显示一次。
+            </p>
+          </template>
+        </div>
       </section>
       <section class="panel">
         <header class="panel-heading">
@@ -506,7 +614,9 @@ async function closePublicTunnel(tunnelId: string) {
               <tr v-for="mount in data.mounts" :key="mount.id">
                 <td class="name-cell">
                   <strong class="mount-alias">{{ mount.alias }}</strong>
-                  <small v-if="duplicateAlias(mount)" class="mount-duplicate-note"
+                  <small
+                    v-if="duplicateAlias(mount)"
+                    class="mount-duplicate-note"
                     >别名重复，请以设备和路径区分</small
                   >
                   <p v-if="mount.description" class="mount-description">
@@ -572,26 +682,124 @@ async function closePublicTunnel(tunnelId: string) {
       </section>
       <section class="panel">
         <header class="panel-heading">
-          <h2>公网隧道 <span class="muted">· {{ data.tunnels.length }}</span></h2>
+          <h2>
+            公网隧道
+            <span v-if="tunnelData" class="muted"
+              >· {{ tunnelData.total }}</span
+            >
+          </h2>
         </header>
-        <div v-if="data.tunnels.length" class="table-wrap">
-          <table class="data-table responsive-table">
-            <thead><tr><th>地址</th><th>状态</th><th>目标</th><th>到期时间</th><th><span class="sr-only">操作</span></th></tr></thead>
-            <tbody>
-              <tr v-for="tunnel in data.tunnels" :key="tunnel.tunnel_id">
-                <td class="name-cell"><a class="text-link" :href="tunnel.url" target="_blank" rel="noreferrer">{{ tunnel.url }}</a><ValueField :value="tunnel.tunnel_id" label="ID" compact /></td>
-                <td><StatusBadge :label="tunnel.status === 'active' ? '可访问' : tunnel.status === 'offline' ? 'Luna 离线' : tunnel.status === 'expired' ? '已过期' : '已关闭'" :tone="tunnel.status === 'active' ? 'success' : tunnel.status === 'offline' ? 'neutral' : 'danger'" /></td>
-                <td><code>{{ tunnel.process_id }}</code><br /><small>127.0.0.1:{{ tunnel.port }}</small></td>
-                <td>{{ dateTime(tunnel.expires_at) }}</td>
-                <td class="action-cell"><button v-if="tunnel.status === 'active' || tunnel.status === 'offline'" class="button danger small" :disabled="Boolean(closingTunnel)" @click="closePublicTunnel(tunnel.tunnel_id)">{{ closingTunnel === tunnel.tunnel_id ? '关闭中…' : '关闭' }}</button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <EmptyState v-else title="暂无公网隧道" description="MCP 客户端可将运行中的托管进程临时暴露到公网；公开 URL 本身即访问凭证。" />
+        <LoadState
+          :loading="tunnelLoading"
+          :error="tunnelError"
+          :has-data="Boolean(tunnelData)"
+          :updated="tunnelUpdated"
+          @retry="refreshTunnels"
+        />
+        <template v-if="tunnelData">
+          <div v-if="tunnelData.items.length" class="table-wrap">
+            <table class="data-table responsive-table tunnels-table">
+              <thead>
+                <tr>
+                  <th>地址</th>
+                  <th>状态</th>
+                  <th>目标</th>
+                  <th>到期时间</th>
+                  <th><span class="sr-only">操作</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="tunnel in tunnelData.items" :key="tunnel.tunnel_id">
+                  <td class="name-cell">
+                    <a
+                      class="text-link tunnel-address"
+                      :href="tunnel.url"
+                      target="_blank"
+                      rel="noreferrer"
+                      >{{ tunnel.url }}</a
+                    >
+                    <ValueField :value="tunnel.tunnel_id" label="ID" compact />
+                  </td>
+                  <td class="status-cell">
+                    <StatusBadge v-bind="tunnelStatus(tunnel)" />
+                  </td>
+                  <td class="tunnel-target-cell">
+                    <code>{{ tunnel.process_id }}</code
+                    ><br /><small>127.0.0.1:{{ tunnel.port }}</small>
+                  </td>
+                  <td class="time-cell">{{ dateTime(tunnel.expires_at) }}</td>
+                  <td class="action-cell">
+                    <div class="row-actions">
+                      <button
+                        v-if="
+                          tunnel.status === 'active' ||
+                          tunnel.status === 'offline'
+                        "
+                        class="button danger small"
+                        :disabled="tunnelActionBusy"
+                        @click="closePublicTunnel(tunnel.tunnel_id)"
+                      >
+                        {{
+                          closingTunnel === tunnel.tunnel_id
+                            ? "关闭中…"
+                            : "关闭"
+                        }}
+                      </button>
+                      <button
+                        v-else
+                        class="button danger small"
+                        :disabled="tunnelActionBusy"
+                        @click="openDeleteTunnel(tunnel)"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <EmptyState
+            v-else
+            :title="tunnelData.total ? '当前页没有记录' : '暂无公网隧道'"
+            :description="
+              tunnelData.total
+                ? '请返回上一页查看仍然保留的隧道。'
+                : 'MCP 客户端可将运行中的托管进程临时暴露到公网；公开 URL 本身即访问凭证。'
+            "
+          />
+          <div
+            v-if="tunnelData.total"
+            class="audit-pagination tunnel-pagination"
+          >
+            <span class="muted"
+              >第 {{ tunnelData.page }} 页 · 共 {{ tunnelData.total }} 条</span
+            >
+            <div class="row-actions">
+              <button
+                class="button secondary small"
+                type="button"
+                :disabled="tunnelPage <= 1 || tunnelLoading"
+                @click="tunnelPage--"
+              >
+                <ChevronLeft :size="15" />上一页
+              </button>
+              <button
+                class="button secondary small"
+                type="button"
+                :disabled="!tunnelData.has_next || tunnelLoading"
+                @click="tunnelPage++"
+              >
+                下一页<ChevronRight :size="15" />
+              </button>
+            </div>
+          </div>
+        </template>
       </section>
       <p v-if="executeCount" class="inline-warning">
-        有 {{ executeCount }} 个挂载允许执行命令。请仅将此项目地址提供给可信客户端。
+        有
+        {{ executeCount }}
+        个挂载允许执行命令。请仅将此项目地址提供给可信客户端。
       </p></template
     >
     <AppModal
@@ -614,10 +822,12 @@ async function closePublicTunnel(tunnelId: string) {
           轮换后，当前令牌会立即失效；已经配置该令牌的客户端需要更新凭证。
         </p>
         <p>
-          令牌默认包含项目 MCP 的完整 scope，但每个挂载目录的读写、执行、HTTP 和隧道权限仍会继续生效。
+          令牌默认包含项目 MCP 的完整 scope，但每个挂载目录的读写、执行、HTTP
+          和隧道权限仍会继续生效。
         </p>
         <p class="muted">
-          令牌不会自动过期；如有泄露风险，请在这里轮换或撤销。服务端只保存令牌的 SHA-256 hash。
+          令牌不会自动过期；如有泄露风险，请在这里轮换或撤销。服务端只保存令牌的
+          SHA-256 hash。
         </p>
         <p v-if="tokenError" class="form-error" role="alert">
           {{ tokenError }}
@@ -638,7 +848,13 @@ async function closePublicTunnel(tunnelId: string) {
             :disabled="tokenBusy"
             @click="createMCPToken"
           >
-            {{ tokenBusy ? "生成中…" : data?.mcpToken.active ? "轮换并生成" : "生成令牌" }}
+            {{
+              tokenBusy
+                ? "生成中…"
+                : data?.mcpToken.active
+                  ? "轮换并生成"
+                  : "生成令牌"
+            }}
           </button>
         </div></template
       ></AppModal
@@ -649,7 +865,8 @@ async function closePublicTunnel(tunnelId: string) {
       :busy="tokenBusy"
       @close="closeTokenRevoke"
       ><p>
-        撤销后，使用当前令牌的 MCP 客户端会立即失去访问权限。之后可以重新生成一个新令牌。
+        撤销后，使用当前令牌的 MCP
+        客户端会立即失去访问权限。之后可以重新生成一个新令牌。
       </p>
       <p v-if="tokenError" class="form-error" role="alert">
         {{ tokenError }}
@@ -965,6 +1182,42 @@ async function closePublicTunnel(tunnelId: string) {
             取消</button
           ><button class="button danger" :disabled="saving" @click="destroy">
             {{ saving ? "删除中…" : "删除项目" }}
+          </button>
+        </div></template
+      ></AppModal
+    >
+    <AppModal
+      :open="Boolean(deleteTunnelTarget)"
+      title="删除公网隧道"
+      :busy="Boolean(deletingTunnel)"
+      @close="closeDeleteTunnel"
+    >
+      <p class="delete-target">{{ deleteTunnelTarget?.url }}</p>
+      <p>
+        此隧道已经关闭或过期，删除后将永久移除隧道记录和访问凭证，无法恢复。
+      </p>
+      <ValueField
+        v-if="deleteTunnelTarget"
+        :value="deleteTunnelTarget.tunnel_id"
+        label="隧道 ID"
+      />
+      <p v-if="tunnelDeleteError" class="form-error" role="alert">
+        {{ tunnelDeleteError }}
+      </p>
+      <template #footer
+        ><div class="modal-actions">
+          <button
+            class="button secondary"
+            :disabled="Boolean(deletingTunnel)"
+            @click="closeDeleteTunnel"
+          >
+            取消</button
+          ><button
+            class="button danger"
+            :disabled="Boolean(deletingTunnel)"
+            @click="destroyTunnel"
+          >
+            {{ deletingTunnel ? "删除中…" : "确认删除" }}
           </button>
         </div></template
       ></AppModal

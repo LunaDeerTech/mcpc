@@ -1528,3 +1528,180 @@ func TestLunaReconnectsAfterTerraRestart(t *testing.T) {
 		t.Fatalf("Luna reconnected too slowly after stable connection: %v", elapsed)
 	}
 }
+
+func TestProjectTunnelPaginationAndDeletionAPI(t *testing.T) {
+	server, err := New(Config{
+		PublicURL:     "http://127.0.0.1:18180",
+		AdminPassword: "secret",
+		DataPath:      filepath.Join(t.TempDir(), "mcpc.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	project, err := server.store.CreateProject("Tunnel API project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProject, err := server.store.CreateProject("Other tunnel project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := server.store.CreateLuna("Tunnel API Luna")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount, err := server.store.AddMountWithMetadata(project.ID, enrollment.Luna.ID, "/tmp/tunnel-api", "tunnel", "", true, false, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tunnels := make([]*store.Tunnel, 0, 6)
+	for i := 0; i < 6; i++ {
+		expiresAt := time.Now().UTC().Add(time.Hour)
+		if i == 0 {
+			expiresAt = time.Now().UTC().Add(-time.Minute)
+		}
+		tunnel, err := server.store.CreateTunnel(project.ID, mount.ID, enrollment.Luna.ID, "process", 5000+i, expiresAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdAt := time.Date(2026, time.January, 2, 0, i, 0, 0, time.UTC)
+		if _, err := server.store.DB().Exec(`UPDATE tunnels SET created_at=? WHERE id=?`, createdAt.Format(time.RFC3339Nano), tunnel.ID); err != nil {
+			t.Fatal(err)
+		}
+		tunnels = append(tunnels, tunnel)
+	}
+	if err := server.store.CloseTunnel(tunnels[1].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	login := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session", strings.NewReader(`{"password":"secret"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(login, loginReq)
+	if login.Code != http.StatusOK || len(login.Result().Cookies()) == 0 {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var session struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(login.Body.Bytes(), &session); err != nil || session.CSRF == "" {
+		t.Fatalf("missing session csrf: %s", login.Body.String())
+	}
+	cookie := login.Result().Cookies()[0]
+	request := func(method, path string, csrf bool) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil)
+		req.AddCookie(cookie)
+		if csrf {
+			req.Header.Set(auth.CSRFHeader, session.CSRF)
+		}
+		server.Handler().ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	unauthorized := httptest.NewRecorder()
+	server.Handler().ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+project.ID+"/tunnels?page=1", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("tunnel list without session should be unauthorized: %d %s", unauthorized.Code, unauthorized.Body.String())
+	}
+	invalidPage := request(http.MethodGet, "/api/v1/projects/"+project.ID+"/tunnels?page=0", false)
+	if invalidPage.Code != http.StatusBadRequest {
+		t.Fatalf("invalid tunnel page should be rejected: %d %s", invalidPage.Code, invalidPage.Body.String())
+	}
+
+	pageOne := request(http.MethodGet, "/api/v1/projects/"+project.ID+"/tunnels?page=1", false)
+	if pageOne.Code != http.StatusOK {
+		t.Fatalf("first tunnel page: %d %s", pageOne.Code, pageOne.Body.String())
+	}
+	var firstPage struct {
+		Items    []json.RawMessage `json:"items"`
+		Page     int               `json:"page"`
+		PageSize int               `json:"page_size"`
+		Total    int               `json:"total"`
+		HasNext  bool              `json:"has_next"`
+	}
+	if err := json.Unmarshal(pageOne.Body.Bytes(), &firstPage); err != nil {
+		t.Fatal(err)
+	}
+	if firstPage.Page != 1 || firstPage.PageSize != store.TunnelPageSize || firstPage.Total != 6 || len(firstPage.Items) != 5 || !firstPage.HasNext {
+		t.Fatalf("unexpected first tunnel page: %#v", firstPage)
+	}
+
+	pageTwo := request(http.MethodGet, "/api/v1/projects/"+project.ID+"/tunnels?page=2", false)
+	if pageTwo.Code != http.StatusOK {
+		t.Fatalf("second tunnel page: %d %s", pageTwo.Code, pageTwo.Body.String())
+	}
+	var secondPage struct {
+		Items   []json.RawMessage `json:"items"`
+		Total   int               `json:"total"`
+		HasNext bool              `json:"has_next"`
+	}
+	if err := json.Unmarshal(pageTwo.Body.Bytes(), &secondPage); err != nil {
+		t.Fatal(err)
+	}
+	if secondPage.Total != 6 || len(secondPage.Items) != 1 || secondPage.HasNext {
+		t.Fatalf("unexpected second tunnel page: %#v", secondPage)
+	}
+
+	pageThree := request(http.MethodGet, "/api/v1/projects/"+project.ID+"/tunnels?page=3", false)
+	if pageThree.Code != http.StatusOK {
+		t.Fatalf("out-of-range tunnel page: %d %s", pageThree.Code, pageThree.Body.String())
+	}
+	var emptyPage struct {
+		Items   []json.RawMessage `json:"items"`
+		HasNext bool              `json:"has_next"`
+	}
+	if err := json.Unmarshal(pageThree.Body.Bytes(), &emptyPage); err != nil {
+		t.Fatal(err)
+	}
+	if emptyPage.Items == nil || len(emptyPage.Items) != 0 || emptyPage.HasNext {
+		t.Fatalf("out-of-range tunnel page should return an empty array: %#v", emptyPage)
+	}
+
+	missingCSRF := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/tunnels/"+tunnels[2].ID+"/delete", false)
+	if missingCSRF.Code != http.StatusForbidden {
+		t.Fatalf("tunnel deletion without csrf should be forbidden: %d %s", missingCSRF.Code, missingCSRF.Body.String())
+	}
+	activeBlocked := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/tunnels/"+tunnels[2].ID+"/delete", true)
+	if activeBlocked.Code != http.StatusConflict {
+		t.Fatalf("active tunnel deletion should conflict: %d %s", activeBlocked.Code, activeBlocked.Body.String())
+	}
+
+	closed := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/tunnels/"+tunnels[2].ID, true)
+	if closed.Code != http.StatusOK || !strings.Contains(closed.Body.String(), `"closed":true`) {
+		t.Fatalf("closing active tunnel: %d %s", closed.Code, closed.Body.String())
+	}
+	deletedClosed := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/tunnels/"+tunnels[2].ID+"/delete", true)
+	if deletedClosed.Code != http.StatusOK || !strings.Contains(deletedClosed.Body.String(), `"deleted":true`) {
+		t.Fatalf("deleting closed tunnel: %d %s", deletedClosed.Code, deletedClosed.Body.String())
+	}
+
+	deletedExpired := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/tunnels/"+tunnels[0].ID+"/delete", true)
+	if deletedExpired.Code != http.StatusOK || !strings.Contains(deletedExpired.Body.String(), `"deleted":true`) {
+		t.Fatalf("deleting expired tunnel: %d %s", deletedExpired.Code, deletedExpired.Body.String())
+	}
+
+	postTunnel, err := server.store.CreateTunnel(project.ID, mount.ID, enrollment.Luna.ID, "post", 6000, time.Now().UTC().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.store.CloseTunnel(postTunnel.ID); err != nil {
+		t.Fatal(err)
+	}
+	deletedWithPost := request(http.MethodPost, "/api/v1/projects/"+project.ID+"/tunnels/"+postTunnel.ID+"/delete", true)
+	if deletedWithPost.Code != http.StatusOK || !strings.Contains(deletedWithPost.Body.String(), `"deleted":true`) {
+		t.Fatalf("deleting closed tunnel through POST compatibility route: %d %s", deletedWithPost.Code, deletedWithPost.Body.String())
+	}
+
+	wrongProject := request(http.MethodDelete, "/api/v1/projects/"+otherProject.ID+"/tunnels/"+tunnels[1].ID+"/delete", true)
+	if wrongProject.Code != http.StatusNotFound {
+		t.Fatalf("cross-project tunnel deletion should be not found: %d %s", wrongProject.Code, wrongProject.Body.String())
+	}
+	missing := request(http.MethodDelete, "/api/v1/projects/"+project.ID+"/tunnels/"+tunnels[2].ID+"/delete", true)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("deleted tunnel should not be deletable again: %d %s", missing.Code, missing.Body.String())
+	}
+}

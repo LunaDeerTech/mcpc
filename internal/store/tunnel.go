@@ -110,6 +110,61 @@ func (s *Store) ListTunnels(projectID string) ([]Tunnel, error) {
 	return out, rows.Err()
 }
 
+const TunnelPageSize = 5
+
+type TunnelPage struct {
+	Items    []Tunnel `json:"items"`
+	Page     int      `json:"page"`
+	PageSize int      `json:"page_size"`
+	Total    int      `json:"total"`
+	HasNext  bool     `json:"has_next"`
+}
+
+func (s *Store) ListTunnelsPage(projectID string, page int) (TunnelPage, error) {
+	if page < 1 {
+		page = 1
+	}
+
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tunnels WHERE project_id=?`, projectID).Scan(&total); err != nil {
+		return TunnelPage{}, err
+	}
+	if total == 0 || page > (total-1)/TunnelPageSize+1 {
+		return TunnelPage{
+			Items:    make([]Tunnel, 0),
+			Page:     page,
+			PageSize: TunnelPageSize,
+			Total:    total,
+		}, nil
+	}
+
+	offset := (page - 1) * TunnelPageSize
+	rows, err := s.db.Query(tunnelSelect+` WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`, projectID, TunnelPageSize, offset)
+	if err != nil {
+		return TunnelPage{}, err
+	}
+	defer rows.Close()
+
+	items := make([]Tunnel, 0, TunnelPageSize)
+	for rows.Next() {
+		t, err := scanTunnel(rows)
+		if err != nil {
+			return TunnelPage{}, err
+		}
+		items = append(items, *t)
+	}
+	if err := rows.Err(); err != nil {
+		return TunnelPage{}, err
+	}
+	return TunnelPage{
+		Items:    items,
+		Page:     page,
+		PageSize: TunnelPageSize,
+		Total:    total,
+		HasNext:  offset+len(items) < total,
+	}, nil
+}
+
 func (s *Store) CloseTunnel(id string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.Exec(`UPDATE tunnels SET closed_at=? WHERE id=? AND closed_at=''`, now, id)
@@ -120,6 +175,27 @@ func (s *Store) CloseTunnel(id string) error {
 		if _, err := s.GetTunnel(id); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+var ErrTunnelActive = errors.New("tunnel is still active")
+
+func (s *Store) DeleteTunnel(id string) error {
+	tunnel, err := s.GetTunnel(id)
+	if err != nil {
+		return err
+	}
+	if tunnel.Active(time.Now().UTC()) {
+		return ErrTunnelActive
+	}
+
+	result, err := s.db.Exec(`DELETE FROM tunnels WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return sql.ErrNoRows
 	}
 	return nil
 }

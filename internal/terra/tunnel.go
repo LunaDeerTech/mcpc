@@ -273,16 +273,27 @@ func (s *Server) listProjectTunnels(w http.ResponseWriter, r *http.Request) {
 		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "project not found"})
 		return
 	}
-	items, err := s.store.ListTunnels(projectID)
+	page, err := auditQueryInt(r.URL.Query().Get("page"), 1)
+	if err != nil {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "page must be a positive integer"})
+		return
+	}
+	pageData, err := s.store.ListTunnelsPage(projectID, page)
 	if err != nil {
 		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	out := make([]map[string]any, 0, len(items))
-	for i := range items {
-		out = append(out, s.tunnelView(&items[i]))
+	out := make([]map[string]any, 0, len(pageData.Items))
+	for i := range pageData.Items {
+		out = append(out, s.tunnelView(&pageData.Items[i]))
 	}
-	auth.JSON(w, http.StatusOK, out)
+	auth.JSON(w, http.StatusOK, map[string]any{
+		"items":     out,
+		"page":      pageData.Page,
+		"page_size": pageData.PageSize,
+		"total":     pageData.Total,
+		"has_next":  pageData.HasNext,
+	})
 }
 
 func (s *Server) closeProjectTunnel(w http.ResponseWriter, r *http.Request) {
@@ -297,4 +308,22 @@ func (s *Server) closeProjectTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth.JSON(w, http.StatusOK, map[string]bool{"closed": true})
+}
+
+func (s *Server) deleteProjectTunnel(w http.ResponseWriter, r *http.Request) {
+	projectID, tunnelID := chi.URLParam(r, "project_id"), chi.URLParam(r, "tunnel_id")
+	tunnel, err := s.store.GetTunnel(tunnelID)
+	if err != nil || tunnel.ProjectID != projectID {
+		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "tunnel not found"})
+		return
+	}
+	if err := s.store.DeleteTunnel(tunnelID); err != nil {
+		if errors.Is(err, store.ErrTunnelActive) {
+			auth.JSON(w, http.StatusConflict, map[string]string{"error": "tunnel must be closed or expired before deleting"})
+			return
+		}
+		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	auth.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }

@@ -21,9 +21,8 @@ import (
 var version = "0.5.2"
 
 // webdist is produced by `make web` and embedded so the production Terra
-// process remains a single self-contained binary. A tiny checked-in index
-// placeholder keeps direct Go builds useful before the frontend toolchain has
-// been run.
+// process remains a single self-contained binary. Generated files are not
+// tracked in Git; build the console before compiling or testing this package.
 //
 //go:embed all:webdist
 var embeddedWeb embed.FS

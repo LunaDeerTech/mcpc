@@ -66,7 +66,11 @@ to a project. The project MCP URL is shown in the project page and remains
 stable when the project is renamed.
 
 The Vue 3 console is bundled into the Terra binary by `make build`; Node/npm
-are build-time dependencies only. For frontend-only development, run
+are build-time dependencies only. `cmd/mcpc-terra/webdist` is generated and
+ignored by Git. Run `make web` before invoking Go commands directly on Terra
+or running `go test ./...` / `go vet ./...` from a clean checkout. `make build`,
+`make test vet`, release builds, and Docker builds prepare the console automatically.
+For frontend-only development, run
 `cd web && npm run dev` while a Terra instance is listening on `:8080`.
 
 The generated command is shaped like:
@@ -382,7 +386,8 @@ from the display alias. Their `cwd` is relative to the selected mount, and an em
 value runs at that mount's root.
 
 Frontend checks are run with `cd web && npm test && npm run typecheck && npm run build`.
-Backend regression checks are run with `go test ./...`. Responsive and keyboard
+Backend regression checks are run with `make test vet`, which first builds the
+console needed by Go's embed directive. Responsive and keyboard
 checks should additionally cover the shared navigation drawer, modal focus and
 focus restoration, narrow list cards, long paths, and retained data after refresh
 failure. Test resource creation and authorization against an isolated database.

@@ -2,10 +2,10 @@ VERSION ?= 0.5.2
 
 .PHONY: test vet web build build-luna build-native-helper
 
-test:
+test: web
 	go test ./...
 
-vet:
+vet: web
 	go vet ./...
 
 web:

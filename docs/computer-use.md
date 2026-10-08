@@ -194,10 +194,15 @@ MCPC_LUNA_TARGETS="linux-amd64 linux-arm64 windows-amd64 windows-arm64" make bui
 Run the normal checks:
 
 ```sh
+make web
 go test ./...
 go vet ./...
-cd web && npm test && npm run typecheck && npm run build
+cd web && npm test && npm run typecheck
 ```
+
+`make web` generates Terra's embedded console before Go scans all packages;
+these generated files are not tracked in Git. `make test vet` prepares the
+console automatically.
 
 Install Xvfb on Linux to run the isolated native desktop integration test (it
 starts its own display, never the user's desktop):

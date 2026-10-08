@@ -3,6 +3,7 @@
 /artifacts/
 /dist/
 web/node_modules/
+/cmd/mcpc-terra/webdist/
 *.db
 *.db-shm
 *.db-wal

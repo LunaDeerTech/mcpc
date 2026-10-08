@@ -41,7 +41,7 @@ import (
 //go:embed assets/install.sh assets/install.ps1
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.5.0"
+const defaultVersion = "0.5.1"
 
 type Config struct {
 	ListenAddr       string
@@ -1413,19 +1413,21 @@ func (s *Server) listLunas(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	type item struct {
-		ID            string     `json:"id"`
-		Name          string     `json:"name"`
-		Version       string     `json:"version"`
-		OS            string     `json:"os"`
-		Arch          string     `json:"arch"`
-		Revoked       bool       `json:"revoked"`
-		Online        bool       `json:"online"`
-		LastSeen      *time.Time `json:"last_seen,omitempty"`
-		UpdateCommand string     `json:"update_command"`
+		ID                   string     `json:"id"`
+		Name                 string     `json:"name"`
+		Version              string     `json:"version"`
+		OS                   string     `json:"os"`
+		Arch                 string     `json:"arch"`
+		Revoked              bool       `json:"revoked"`
+		Online               bool       `json:"online"`
+		LastSeen             *time.Time `json:"last_seen,omitempty"`
+		UpdateCommand        string     `json:"update_command"`
+		UnixUpdateCommand    string     `json:"unix_update_command"`
+		WindowsUpdateCommand string     `json:"windows_update_command"`
 	}
 	out := make([]item, 0, len(lunas))
 	for _, l := range lunas {
-		out = append(out, item{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: platformUpdateCommand(s.cfg.PublicURL, l.OS)})
+		out = append(out, item{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: platformUpdateCommand(s.cfg.PublicURL, l.OS), UnixUpdateCommand: updateCommand(s.cfg.PublicURL), WindowsUpdateCommand: windowsInstallCommand(s.cfg.PublicURL, "")})
 	}
 	auth.JSON(w, http.StatusOK, out)
 }
@@ -1727,18 +1729,20 @@ func (s *Server) overview(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	type lunaItem struct {
-		ID            string     `json:"id"`
-		Name          string     `json:"name"`
-		Version       string     `json:"version"`
-		OS            string     `json:"os"`
-		Arch          string     `json:"arch"`
-		Revoked       bool       `json:"revoked"`
-		Online        bool       `json:"online"`
-		LastSeen      *time.Time `json:"last_seen,omitempty"`
-		UpdateCommand string     `json:"update_command"`
+		ID                   string     `json:"id"`
+		Name                 string     `json:"name"`
+		Version              string     `json:"version"`
+		OS                   string     `json:"os"`
+		Arch                 string     `json:"arch"`
+		Revoked              bool       `json:"revoked"`
+		Online               bool       `json:"online"`
+		LastSeen             *time.Time `json:"last_seen,omitempty"`
+		UpdateCommand        string     `json:"update_command"`
+		UnixUpdateCommand    string     `json:"unix_update_command"`
+		WindowsUpdateCommand string     `json:"windows_update_command"`
 	}
 	toLuna := func(l store.Luna) lunaItem {
-		return lunaItem{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: platformUpdateCommand(s.cfg.PublicURL, l.OS)}
+		return lunaItem{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: platformUpdateCommand(s.cfg.PublicURL, l.OS), UnixUpdateCommand: updateCommand(s.cfg.PublicURL), WindowsUpdateCommand: windowsInstallCommand(s.cfg.PublicURL, "")}
 	}
 	sort.SliceStable(lunas, func(i, j int) bool { return lunas[i].LastSeen.After(lunas[j].LastSeen) })
 	recentLunas := make([]lunaItem, 0, len(lunas))

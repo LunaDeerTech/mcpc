@@ -926,9 +926,11 @@ async function destroyTunnel() {
             id="mount-path"
             v-model="path"
             :placeholder="
-              selected?.os === 'linux'
-                ? '/home/user/projects'
-                : '/Users/your-name/Projects'
+              selected?.os === 'windows'
+                ? 'C:\\Users\\your-name\\Projects'
+                : selected?.os === 'linux'
+                  ? '/home/user/projects'
+                  : '/Users/your-name/Projects'
             "
             :disabled="saving || !online.length"
             :aria-invalid="Boolean(pathError)"

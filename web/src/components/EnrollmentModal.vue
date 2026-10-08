@@ -3,6 +3,11 @@ import { computed, ref, watch } from "vue";
 import AppModal from "./AppModal.vue";
 import CopyButton from "./CopyButton.vue";
 import ValueField from "./ValueField.vue";
+import CommandPlatformPicker from "./CommandPlatformPicker.vue";
+import {
+  enrollmentCommandPlatform,
+  type CommandPlatform,
+} from "../commandPlatform";
 const props = defineProps<{
   result: {
     token: string;
@@ -11,9 +16,10 @@ const props = defineProps<{
   } | null;
   name: string;
   lunaId: string;
+  targetOs?: string;
 }>();
 const emit = defineEmits<{ close: [] }>();
-const target = ref("unix");
+const target = ref<CommandPlatform>(enrollmentCommandPlatform(props.targetOs));
 const command = computed(() =>
   target.value === "windows"
     ? props.result?.windows_install_command || ""
@@ -22,13 +28,18 @@ const command = computed(() =>
 const copied = ref(false),
   confirmClose = ref(false);
 watch(
-  () => props.result,
+  () => [props.result, props.targetOs],
   () => {
     copied.value = false;
-    target.value = "unix";
+    target.value = enrollmentCommandPlatform(props.targetOs);
     confirmClose.value = false;
   },
+  { immediate: true },
 );
+watch(command, () => {
+  copied.value = false;
+  confirmClose.value = false;
+});
 function close() {
   if (!copied.value) {
     confirmClose.value = true;
@@ -47,32 +58,36 @@ function close() {
       <p class="success-banner">
         安装命令已生成，有效期 15 分钟，仅可使用一次。
       </p>
-      <label v-if="result.windows_install_command"
-        >目标系统
-        <select v-model="target" @change="copied = false">
-          <option value="unix">macOS / Linux</option>
-          <option value="windows">Windows（PowerShell）</option>
-        </select>
-      </label>
-      <div class="command-block">
-        <div class="command-heading">
-          <strong>安装命令</strong
-          ><CopyButton
-            :value="command"
-            label="复制命令"
-            @copied="copied = true"
-          />
+      <CommandPlatformPicker v-model="target" name="enrollment-platform">
+        <p v-if="!command" class="error-banner" role="alert">
+          Terra 未提供此系统的安装命令。请升级 Terra
+          并刷新页面后重新生成安装命令。
+        </p>
+        <div v-else class="command-block">
+          <div class="command-heading">
+            <strong>安装命令</strong
+            ><CopyButton
+              :key="command"
+              :value="command"
+              label="复制命令"
+              @copied="copied = true"
+            />
+          </div>
+          <code tabindex="0">{{ command }}</code>
         </div>
-        <code tabindex="0">{{ command }}</code>
-      </div>
-      <ol class="install-steps">
-        <li>
-          在目标电脑的{{
-            target === "windows" ? " PowerShell " : "终端"
-          }}运行安装命令。
-        </li>
-        <li>运行完成后查看设备状态，确认 Luna 已在线。</li>
-      </ol>
+        <ol v-if="command" class="install-steps">
+          <li>
+            在目标电脑的{{
+              target === "windows" ? " PowerShell " : "终端"
+            }}运行安装命令。
+          </li>
+          <li>运行完成后查看设备状态，确认 Luna 已在线。</li>
+        </ol>
+        <p v-if="command && target === 'windows'" class="muted">
+          请在当前登录用户的 PowerShell 中运行。Luna
+          会在后台运行；重新登录后需手动启动。
+        </p>
+      </CommandPlatformPicker>
       <RouterLink class="text-link" :to="`/lunas/${lunaId}`" target="_blank"
         >在新标签页查看设备状态</RouterLink
       >

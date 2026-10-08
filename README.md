@@ -9,14 +9,14 @@ Model Context Protocol endpoint while Luna keeps the connection outbound.
 Build both binaries:
 
 ```sh
-make build VERSION=0.5.0
+make build VERSION=0.5.1
 ```
 
 To serve macOS/Linux/Windows downloads as well, build the six Luna
 artifacts and their checksum manifest:
 
 ```sh
-make build-luna VERSION=0.5.0
+make build-luna VERSION=0.5.1
 ```
 
 macOS computer use embeds a signed native helper in each Luna binary. Building
@@ -42,7 +42,7 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses the fixed published `0.5.0` image and only requires
+The GHCR Compose file uses the fixed published `0.5.1` image and only requires
 `MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
 so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 port `8080` to the container's plain HTTP port 8080 and persists the SQLite
@@ -89,7 +89,39 @@ when available.
 ### Windows
 
 Windows 10/11 and Windows Server 2016 or newer are supported on amd64 and
-arm64. Build releases with `make build-luna`, or build on Windows directly:
+arm64. In the console, choose **Windows (PowerShell)** when creating a Luna,
+rotating device credentials, or updating the client. Run the copied command
+in PowerShell.
+
+The installation dialog provides separate macOS/Linux and Windows tabs. For a
+new Luna, it selects a tab based on the browser's operating system; you can
+switch tabs when installing on a different computer. Credential rotation uses
+the Luna's reported operating system when available.
+
+To install or rotate credentials manually, replace the Terra URL and use the
+new one-time token from the console:
+
+```powershell
+$terra = 'https://mcpc.example.com'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+& ([scriptblock]::Create((Invoke-RestMethod "$terra/install.ps1"))) -Token '<one-time-token>'
+```
+
+To update an installed Luna while keeping its device credentials, run the same
+installer without a token:
+
+```powershell
+$terra = 'https://mcpc.example.com'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+& ([scriptblock]::Create((Invoke-RestMethod "$terra/install.ps1")))
+```
+
+The installer selects the machine's architecture, downloads and verifies the
+binary, and starts Luna in background mode. These commands also work with
+Terra 0.5.0. If the console still shows an old interface after upgrading Terra,
+refresh it with Ctrl+F5. The `/install.sh` command is for macOS/Linux.
+
+For a manual build, use `make build-luna`, or build on Windows directly:
 
 ```powershell
 go build -o mcpc-luna.exe ./cmd/mcpc-luna
@@ -100,6 +132,7 @@ For a prebuilt binary, download from your Terra server using PowerShell
 
 ```powershell
 $terra = 'https://mcpc.example.com'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Invoke-WebRequest "$terra/downloads/luna/windows/amd64" -OutFile mcpc-luna.exe
 Invoke-WebRequest "$terra/downloads/luna/manifest" -OutFile SHA256SUMS
 $expected = ((Get-Content SHA256SUMS | Where-Object { $_ -match '  mcpc-luna-windows-amd64\.exe$' }) -split '\s+')[0]
@@ -113,12 +146,8 @@ if (!$expected -or (Get-FileHash .\mcpc-luna.exe -Algorithm SHA256).Hash -ne $ex
 .\mcpc-luna.exe stop
 ```
 
-The console also offers a Windows (PowerShell) installation command. It
-downloads `/install.ps1`, verifies the checksum, enrolls the device, and starts
-Luna in background mode. Run the Windows update command shown on the Luna page
-to upgrade while keeping the device identity; failed upgrades restore the
-previous binary when available. For the manual steps above, copy the one-time
-token from the console. The `/install.sh` command is for macOS/Linux. The default Windows
+Failed installer upgrades restore the previous binary when available.
+For the manual steps above, copy the one-time token from the console. The default Windows
 configuration is `%APPDATA%\mcpc-luna\config.json`. Background mode keeps running
 after the terminal closes and writes `luna.log` and `luna.err` beside the config;
 it does not register a Windows service or start automatically at login.
@@ -151,11 +180,11 @@ and write packages.
 Create and push a release tag from a clean checkout:
 
 ```sh
-git tag -a v0.5.0 -m "Release v0.5.0"
+git tag -a v0.5.1 -m "Release v0.5.1"
 git push origin main --follow-tags
 ```
 
-The workflow publishes `ghcr.io/<owner>/<repository>` with `0.5.0`, `0.5`,
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.5.1`, `0.5`,
 and `latest` tags. GitHub may keep a newly published package private until its
 package visibility is changed in the repository's Packages settings. The
 workflow also supports manual dispatch with a version input for retrying a

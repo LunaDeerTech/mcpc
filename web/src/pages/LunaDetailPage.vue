@@ -7,7 +7,7 @@ import {
   ShieldOff,
   Trash2,
 } from "lucide-vue-next";
-import { ref, computed, onMounted, onBeforeUnmount } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   APIError,
@@ -31,6 +31,7 @@ import AppModal from "../components/AppModal.vue";
 import NameForm from "../components/NameForm.vue";
 import EnrollmentModal from "../components/EnrollmentModal.vue";
 import CopyButton from "../components/CopyButton.vue";
+import CommandPlatformPicker from "../components/CommandPlatformPicker.vue";
 import { useToast } from "../composables/toast";
 const route = useRoute(),
   router = useRouter(),
@@ -106,10 +107,26 @@ const path = ref(""),
     install_command: string;
     windows_install_command?: string;
   } | null>(null);
+const updateTarget = ref<"unix" | "windows">("unix");
+watch(updateOpen, (open) => {
+  if (open)
+    updateTarget.value = luna.value?.os === "windows" ? "windows" : "unix";
+});
 const updateCommand = computed(() => {
-  if (luna.value?.update_command) return luna.value.update_command;
-  const url = new URL("/install.sh", window.location.origin).toString();
-  return `curl -fsSL ${url} | sh`;
+  const device = luna.value;
+  if (!device) return "";
+  const command =
+    updateTarget.value === "windows"
+      ? device.windows_update_command
+      : device.unix_update_command;
+  if (command) return command;
+  const legacy = device.update_command || "";
+  if (updateTarget.value === "windows") {
+    return device.os === "windows" && !/^\s*curl\b/i.test(legacy) ? legacy : "";
+  }
+  return !device.os || device.os === "darwin" || device.os === "linux"
+    ? legacy
+    : "";
 });
 let request = 0;
 async function browse() {
@@ -267,9 +284,11 @@ async function action(kind: "rotate" | "revoke") {
                 id="browse-path"
                 v-model="path"
                 :placeholder="
-                  luna.os === 'linux'
-                    ? '/home/user/projects'
-                    : '/Users/your-name/Projects'
+                  luna.os === 'windows'
+                    ? 'C:\\Users\\your-name\\Projects'
+                    : luna.os === 'linux'
+                      ? '/home/user/projects'
+                      : '/Users/your-name/Projects'
                 "
                 :disabled="browseLoading || !luna.online || luna.revoked"
                 :aria-invalid="Boolean(browseError)"
@@ -340,24 +359,35 @@ async function action(kind: "rotate" | "revoke") {
       wide
       @close="updateOpen = false"
       ><div class="stack">
-        <p>
-          在目标 Mac 或 Linux 设备的终端运行以下命令。更新会保留现有 Luna
-          身份，不需要重新注册。
-        </p>
-        <div class="command-block">
-          <div class="command-heading">
-            <strong>更新命令</strong
-            ><CopyButton
-              :value="updateCommand"
-              label="复制命令"
-              @copied="show('更新命令已复制', 'success')"
-            />
+        <CommandPlatformPicker v-model="updateTarget" name="update-platform">
+          <p>
+            在目标设备的{{
+              updateTarget === "windows" ? " PowerShell " : "终端"
+            }}运行以下命令。更新会保留现有 Luna 身份，不需要重新注册。
+          </p>
+          <p v-if="!updateCommand" class="error-banner" role="alert">
+            Terra 未提供此系统的更新命令。请升级 Terra 并刷新页面后重试。
+          </p>
+          <div v-else class="command-block">
+            <div class="command-heading">
+              <strong>更新命令</strong
+              ><CopyButton
+                :key="updateCommand"
+                :value="updateCommand"
+                label="复制命令"
+                @copied="show('更新命令已复制', 'success')"
+              />
+            </div>
+            <code tabindex="0">{{ updateCommand }}</code>
           </div>
-          <code tabindex="0">{{ updateCommand }}</code>
-        </div>
-        <p class="muted">
-          命令会下载当前平台的最新 Luna 客户端并重启对应的用户级服务。
-        </p>
+          <p v-if="updateCommand" class="muted">
+            {{
+              updateTarget === "windows"
+                ? "请使用安装 Luna 时的 Windows 用户运行。命令会下载最新客户端并重新启动后台进程；重新登录后需手动启动。"
+                : "命令会下载当前平台的最新 Luna 客户端并重启对应的用户级服务。"
+            }}
+          </p>
+        </CommandPlatformPicker>
       </div>
       <template #footer
         ><div class="modal-actions">
@@ -486,6 +516,7 @@ async function action(kind: "rotate" | "revoke") {
       :result="token"
       :name="luna?.name || ''"
       :luna-id="id"
+      :target-os="luna?.os"
       @close="token = null"
     />
   </div>

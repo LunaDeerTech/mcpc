@@ -50,3 +50,13 @@ func TestPowerShellInstallerURLQuoting(t *testing.T) {
 		t.Fatal("Windows update did not use PowerShell")
 	}
 }
+
+func TestPowerShellInstallerEnablesTLSBeforeDownload(t *testing.T) {
+	const bootstrap = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; "
+	for _, token := range []string{"", "enrollment-token"} {
+		command := windowsInstallCommand("https://terra.test/", token)
+		if !strings.HasPrefix(command, bootstrap+"& ([scriptblock]::Create((Invoke-RestMethod 'https://terra.test/install.ps1')))") {
+			t.Fatalf("installer must enable TLS 1.2 before its initial request: %s", command)
+		}
+	}
+}

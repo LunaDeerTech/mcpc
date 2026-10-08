@@ -20,7 +20,10 @@ func (s *Server) installPowerShellScript(w http.ResponseWriter, _ *http.Request)
 }
 
 func windowsInstallCommand(publicURL, token string) string {
-	command := "& ([scriptblock]::Create((Invoke-RestMethod " + powerShellQuote(strings.TrimRight(publicURL, "/")+"/install.ps1") + ")))"
+	// Windows PowerShell 5.1 can default to older TLS versions. Enable TLS 1.2
+	// before fetching the installer; the installer's own setting is too late
+	// for this first request.
+	command := "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((Invoke-RestMethod " + powerShellQuote(strings.TrimRight(publicURL, "/")+"/install.ps1") + ")))"
 	if token != "" {
 		command += " -Token " + powerShellQuote(token)
 	}

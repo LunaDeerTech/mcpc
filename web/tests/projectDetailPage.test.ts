@@ -11,6 +11,7 @@ import type {
   TunnelPage,
 } from "../src/types";
 import {
+  addMount,
   closeTunnel,
   deleteTunnel,
   getMCPToken,
@@ -22,6 +23,7 @@ import {
 } from "../src/api";
 
 const apiMocks = vi.hoisted(() => ({
+  addMount: vi.fn(),
   closeTunnel: vi.fn(),
   deleteTunnel: vi.fn(),
   getMCPToken: vi.fn(),
@@ -135,6 +137,62 @@ describe("ProjectDetailPage tunnels", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("offers a valid absolute path for the selected platform and accepts the Windows example", async () => {
+    const windowsLuna: Luna = {
+      ...luna,
+      id: "windows-luna",
+      name: "Windows PC",
+      os: "windows",
+    };
+    const macLuna: Luna = { ...luna, id: "mac-luna", os: "darwin" };
+    const windowsPath = "C:\\Users\\your-name\\Projects";
+    vi.mocked(listLunas).mockResolvedValue([luna, macLuna, windowsLuna]);
+    vi.mocked(listTunnels).mockResolvedValue(page([], 1, 0));
+    vi.mocked(addMount).mockResolvedValue({
+      id: "windows-mount",
+      project_id: PROJECT_ID,
+      luna_id: windowsLuna.id,
+      luna_name: windowsLuna.name,
+      alias: "Projects",
+      description: "",
+      path: windowsPath,
+      read: true,
+      write: false,
+      execute: false,
+      http_fetch: false,
+      tunnel: false,
+      computer_use: false,
+    });
+    const { wrapper } = await mountPage();
+    await wrapper
+      .findAll("button")
+      .find((button) => button.text() === "添加挂载")!
+      .trigger("click");
+
+    const form = wrapper.get("#add-mount");
+    const input = form.get("#mount-path");
+    expect(input.attributes("placeholder")).toBe("/home/user/projects");
+    await form.get("select").setValue(macLuna.id);
+    expect(input.attributes("placeholder")).toBe("/Users/your-name/Projects");
+    await form.get("select").setValue(windowsLuna.id);
+    expect(input.attributes("placeholder")).toBe(windowsPath);
+    await input.setValue(input.attributes("placeholder"));
+    await form.trigger("submit");
+    await flushPromises();
+
+    expect(addMount).toHaveBeenCalledTimes(1);
+    expect(addMount).toHaveBeenCalledWith(
+      PROJECT_ID,
+      expect.objectContaining({
+        luna_id: windowsLuna.id,
+        path: windowsPath,
+        alias: "Projects",
+      }),
+    );
+    expect(wrapper.find("#add-mount").exists()).toBe(false);
+    wrapper.unmount();
   });
 
   it("saves and revokes desktop permission independently of directory permissions", async () => {

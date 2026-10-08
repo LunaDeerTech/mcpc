@@ -57,24 +57,33 @@ func TestWindowsInstallerEnrollUpgradeRotateAndRejectBadChecksum(t *testing.T) {
 	config := filepath.Join(dir, "configuration with spaces", "config.json")
 	installDir := filepath.Join(dir, "install with spaces")
 	t.Cleanup(func() { _ = luna.Stop(config) })
-	script, err := embeddedInstallScript.ReadFile("assets/install.ps1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	installer := filepath.Join(dir, "install.ps1")
-	installerScript := strings.ReplaceAll(string(script), "__MCPC_PUBLIC_URL__", powerShellQuote(httpServer.URL))
-	// Reproduce hosts where Get-FileHash is unavailable (for example Windows
-	// PowerShell inheriting PowerShell 7's module path). The installer must
-	// still verify checksums before replacing or stopping the running binary.
-	installerScript = strings.Replace(installerScript, "$ErrorActionPreference = 'Stop'", "$ErrorActionPreference = 'Stop'\nfunction Get-FileHash { throw 'Get-FileHash is unavailable in this host' }", 1)
-	if err := os.WriteFile(installer, []byte(installerScript), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	bootstrap := filepath.Join(dir, "console command.ps1")
 	run := func(token string) (string, error) {
-		args := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer, "-InstallDir", installDir, "-Config", config}
-		if token != "" {
-			args = append(args, "-Token", token)
+		t.Helper()
+		// Execute the actual console command against the public installer route.
+		// Reproduce a PowerShell 5.1 session with legacy TLS defaults and verify
+		// that TLS 1.2 is enabled before the first request, then delegate to the
+		// real cmdlet. HTTP keeps this independent of certificate trust settings.
+		// Get-FileHash remains unavailable to retain the checksum regression.
+		script := `$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls
+$script:InstallerRequested = $false
+function Get-FileHash { throw 'Get-FileHash is unavailable in this host' }
+function Invoke-RestMethod {
+    param([string]$Uri)
+    if (!([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType]::Tls12)) {
+        throw 'TLS 1.2 was not enabled before downloading the installer'
+    }
+    $script:InstallerRequested = $true
+    Microsoft.PowerShell.Utility\Invoke-RestMethod -Uri $Uri -ErrorAction Stop
+}
+` + windowsInstallCommand(httpServer.URL, token) + " -InstallDir " + powerShellQuote(installDir) + " -Config " + powerShellQuote(config) + `
+if (!$script:InstallerRequested) { throw 'Console command did not download the installer' }
+`
+		if err := os.WriteFile(bootstrap, []byte(script), 0o600); err != nil {
+			t.Fatal(err)
 		}
+		args := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", bootstrap}
 		output, err := exec.Command("powershell.exe", args...).CombinedOutput()
 		return string(output), err
 	}

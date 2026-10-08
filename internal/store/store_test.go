@@ -591,3 +591,28 @@ func TestRotateLunaTokenInvalidatesDeviceCredentialAndKeepsMounts(t *testing.T) 
 		t.Fatalf("unexpected re-enrolled Luna: %#v", reenrolled)
 	}
 }
+
+func TestWindowsMountPathsOnTerra(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "mcpc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	enrollment, err := s.CreateLuna("Windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := s.CreateProject("Windows files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{`C:\Users\Alice\Projects`, `\\server\share\work`} {
+		mount, err := s.AddMount(project.ID, enrollment.Luna.ID, path, true, false, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mount.Path != path || (mount.Alias != "Projects" && mount.Alias != "work") {
+			t.Fatalf("Windows mount: %#v", mount)
+		}
+	}
+}

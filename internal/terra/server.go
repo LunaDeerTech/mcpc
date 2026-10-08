@@ -38,7 +38,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-//go:embed assets/install.sh
+//go:embed assets/install.sh assets/install.ps1
 var embeddedInstallScript embed.FS
 
 const defaultVersion = "0.4.5"
@@ -307,6 +307,7 @@ func (s *Server) routes() http.Handler {
 	r.Handle("/tunnel/{secret}/*", http.HandlerFunc(s.tunnelProxy))
 
 	r.Get("/install.sh", s.installScript)
+	r.Get("/install.ps1", s.installPowerShellScript)
 	r.Get("/downloads/luna/manifest", s.downloadManifest)
 	r.Get("/downloads/luna/{os}/{arch}", s.downloadLuna)
 
@@ -1310,11 +1311,16 @@ func (s *Server) installScript(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) downloadLuna(w http.ResponseWriter, r *http.Request) {
 	goos, arch := chi.URLParam(r, "os"), chi.URLParam(r, "arch")
-	if (goos != "darwin" && goos != "linux") || (arch != "amd64" && arch != "arm64") {
+	if (goos != "darwin" && goos != "linux" && goos != "windows") || (arch != "amd64" && arch != "arm64") {
 		http.NotFound(w, r)
 		return
 	}
 	name := "mcpc-luna-" + goos + "-" + arch
+	downloadName := "mcpc-luna"
+	if goos == "windows" {
+		name += ".exe"
+		downloadName += ".exe"
+	}
 	path := filepath.Join(s.cfg.LunaArtifactsDir, name)
 	if filepath.Clean(path) != path {
 		http.NotFound(w, r)
@@ -1327,7 +1333,7 @@ func (s *Server) downloadLuna(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="mcpc-luna"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+downloadName+`"`)
 	if info, err := file.Stat(); err == nil {
 		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	}
@@ -1397,7 +1403,7 @@ func (s *Server) listLunas(w http.ResponseWriter, _ *http.Request) {
 	}
 	out := make([]item, 0, len(lunas))
 	for _, l := range lunas {
-		out = append(out, item{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: updateCommand(s.cfg.PublicURL)})
+		out = append(out, item{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: platformUpdateCommand(s.cfg.PublicURL, l.OS)})
 	}
 	auth.JSON(w, http.StatusOK, out)
 }
@@ -1436,7 +1442,7 @@ func (s *Server) createLuna(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	auth.JSON(w, http.StatusCreated, map[string]any{"luna": enrollment.Luna, "token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token)})
+	auth.JSON(w, http.StatusCreated, map[string]any{"luna": enrollment.Luna, "token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token), "windows_install_command": windowsInstallCommand(s.cfg.PublicURL, enrollment.Token)})
 }
 
 func (s *Server) renameLuna(w http.ResponseWriter, r *http.Request) {
@@ -1489,7 +1495,7 @@ func (s *Server) rotateLunaToken(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.CloseTunnelsForLuna(lunaID)
 	s.broker.Disconnect(lunaID)
 	w.Header().Set("Cache-Control", "no-store")
-	auth.JSON(w, http.StatusOK, map[string]any{"token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token)})
+	auth.JSON(w, http.StatusOK, map[string]any{"token": enrollment.Token, "install_command": installCommand(s.cfg.PublicURL, enrollment.Token), "windows_install_command": windowsInstallCommand(s.cfg.PublicURL, enrollment.Token)})
 }
 
 func (s *Server) revokeLuna(w http.ResponseWriter, r *http.Request) {
@@ -1510,12 +1516,12 @@ func (s *Server) revokeLuna(w http.ResponseWriter, r *http.Request) {
 func (s *Server) browseLuna(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "luna_id")
 	path := r.URL.Query().Get("path")
-	if !filepath.IsAbs(path) {
+	if !protocol.IsAbsoluteMountPath(path) {
 		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "path must be absolute"})
 		return
 	}
 	payload, _ := json.Marshal(protocol.PathRequest{Path: "."})
-	request := protocol.Request{MountPath: filepath.Clean(path), Permissions: map[string]bool{"read": true}, Payload: payload}
+	request := protocol.Request{MountPath: protocol.CleanMountPath(path), Permissions: map[string]bool{"read": true}, Payload: payload}
 	response, err := s.broker.Dispatch(r.Context(), id, "list_directory", request)
 	if err != nil {
 		auth.JSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -1710,7 +1716,7 @@ func (s *Server) overview(w http.ResponseWriter, _ *http.Request) {
 		UpdateCommand string     `json:"update_command"`
 	}
 	toLuna := func(l store.Luna) lunaItem {
-		return lunaItem{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: updateCommand(s.cfg.PublicURL)}
+		return lunaItem{ID: l.ID, Name: l.Name, Version: l.Version, OS: l.OS, Arch: l.Arch, Revoked: l.Revoked, Online: s.broker.Online(l.ID), LastSeen: optionalTime(l.LastSeen), UpdateCommand: platformUpdateCommand(s.cfg.PublicURL, l.OS)}
 	}
 	sort.SliceStable(lunas, func(i, j int) bool { return lunas[i].LastSeen.After(lunas[j].LastSeen) })
 	recentLunas := make([]lunaItem, 0, len(lunas))
@@ -1855,7 +1861,7 @@ type mountRequest struct {
 
 func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
 	var req mountRequest
-	if err := decodeBody(r, &req); err != nil || req.LunaID == "" || !filepath.IsAbs(req.Path) {
+	if err := decodeBody(r, &req); err != nil || req.LunaID == "" || !protocol.IsAbsoluteMountPath(req.Path) {
 		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "luna_id and absolute path are required"})
 		return
 	}
@@ -1868,7 +1874,7 @@ func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
 		auth.JSON(w, http.StatusBadGateway, map[string]string{"error": "Luna must be online to validate a mount"})
 		return
 	}
-	path := filepath.Clean(req.Path)
+	path := protocol.CleanMountPath(req.Path)
 	payload, _ := json.Marshal(protocol.PathRequest{Path: "."})
 	response, err := s.broker.Dispatch(r.Context(), req.LunaID, "list_directory", protocol.Request{ProjectID: projectID, MountPath: path, Permissions: map[string]bool{"read": true}, Payload: payload})
 	if err != nil || !response.OK {
@@ -1884,8 +1890,8 @@ func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
 	var validation struct {
 		CanonicalMountPath string `json:"canonical_mount_path"`
 	}
-	if json.Unmarshal(response.Payload, &validation) == nil && filepath.IsAbs(validation.CanonicalMountPath) {
-		path = filepath.Clean(validation.CanonicalMountPath)
+	if json.Unmarshal(response.Payload, &validation) == nil && protocol.IsAbsoluteMountPath(validation.CanonicalMountPath) {
+		path = protocol.CleanMountPath(validation.CanonicalMountPath)
 	}
 	alias, description := "", ""
 	if req.Alias != nil {

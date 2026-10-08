@@ -11,10 +11,12 @@ if [ "${MCPC_SKIP_WEB_BUILD:-0}" != "1" ]; then
 	(cd web && npm ci && npm run build)
 fi
 go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$out/mcpc-terra" ./cmd/mcpc-terra
-for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
+for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64; do
 	os=${target%-*}
 	arch=${target#*-}
-	GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$out/luna/mcpc-luna-$os-$arch" ./cmd/mcpc-luna
+	suffix=""
+	[ "$os" != "windows" ] || suffix=".exe"
+	GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$out/luna/mcpc-luna-$os-$arch$suffix" ./cmd/mcpc-luna
 done
 if command -v sha256sum >/dev/null 2>&1; then
 	(cd "$out/luna" && sha256sum mcpc-luna-*) > "$out/luna/SHA256SUMS"

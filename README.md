@@ -12,7 +12,7 @@ Build both binaries:
 make build VERSION=0.4.5
 ```
 
-To serve local macOS/Linux installer downloads as well, build the four Luna
+To serve macOS/Linux/Windows downloads as well, build the six Luna
 artifacts and their checksum manifest:
 
 ```sh
@@ -79,6 +79,55 @@ managed background mode instead; its detached process writes `luna.log` and
 The installer reports success only after the new process and version are
 verified; failed upgrades restore the previous binary and service definition
 when available.
+
+### Windows
+
+Windows 10/11 and Windows Server 2016 or newer are supported on amd64 and
+arm64. Build releases with `make build-luna`, or build on Windows directly:
+
+```powershell
+go build -o mcpc-luna.exe ./cmd/mcpc-luna
+```
+
+For a prebuilt binary, download from your Terra server using PowerShell
+(replace the server URL and choose `arm64` for Windows on ARM):
+
+```powershell
+$terra = 'https://mcpc.example.com'
+Invoke-WebRequest "$terra/downloads/luna/windows/amd64" -OutFile mcpc-luna.exe
+Invoke-WebRequest "$terra/downloads/luna/manifest" -OutFile SHA256SUMS
+$expected = ((Get-Content SHA256SUMS | Where-Object { $_ -match '  mcpc-luna-windows-amd64\.exe$' }) -split '\s+')[0]
+if (!$expected -or (Get-FileHash .\mcpc-luna.exe -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Luna checksum mismatch'
+}
+.\mcpc-luna.exe enroll --terra $terra --token '<one-time-token>'
+.\mcpc-luna.exe start
+.\mcpc-luna.exe status --json
+# To stop:
+.\mcpc-luna.exe stop
+```
+
+The console also offers a Windows (PowerShell) installation command. It
+downloads `/install.ps1`, verifies the checksum, enrolls the device, and starts
+Luna in background mode. Run the Windows update command shown on the Luna page
+to upgrade while keeping the device identity; failed upgrades restore the
+previous binary when available. For the manual steps above, copy the one-time
+token from the console. The `/install.sh` command is for macOS/Linux. The default Windows
+configuration is `%APPDATA%\mcpc-luna\config.json`. Background mode keeps running
+after the terminal closes and writes `luna.log` and `luna.err` beside the config;
+it does not register a Windows service or start automatically at login.
+For foreground use, run `.\mcpc-luna.exe run` and press Ctrl+C to exit.
+Before upgrading, run `stop`, replace the executable, then run `start`; the
+existing configuration keeps the device identity.
+
+Add Windows mounts in the console using absolute paths such as
+`C:\Users\Alice\Projects` or `\\server\share\project`. MCP file paths remain
+relative to the mount, and may use `/` separators. Commands run through
+`cmd.exe /D /S /C`, so use Windows command syntax; PowerShell commands can be
+invoked explicitly with `powershell.exe -NoProfile -Command "..."`.
+Command timeouts and process stops terminate the entire Windows Job Object,
+and Luna exit also cleans up its managed descendants. `stop` force-terminates
+the Windows Luna process and its children.
 
 Luna also exposes `start`, `stop`, and `status` commands for the configured
 instance. `status --json` reports the running PID, binary version, normalized

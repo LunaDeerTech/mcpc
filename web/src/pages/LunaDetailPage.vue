@@ -101,7 +101,11 @@ const path = ref(""),
   revokeOpen = ref(false),
   actionLoading = ref(false),
   actionError = ref(""),
-  token = ref<{ token: string; install_command: string } | null>(null);
+  token = ref<{
+    token: string;
+    install_command: string;
+    windows_install_command?: string;
+  } | null>(null);
 const updateCommand = computed(() => {
   if (luna.value?.update_command) return luna.value.update_command;
   const url = new URL("/install.sh", window.location.origin).toString();

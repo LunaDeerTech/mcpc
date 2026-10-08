@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -303,11 +304,11 @@ func cleanRelative(path string) (string, error) {
 	if path == "" {
 		return ".", nil
 	}
-	if filepath.IsAbs(path) {
+	if filepath.IsAbs(path) || filepath.VolumeName(path) != "" {
 		return "", errors.New("path is outside mount")
 	}
 	clean := filepath.Clean(filepath.FromSlash(path))
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	if !filepath.IsLocal(clean) {
 		return "", errors.New("path is outside mount")
 	}
 	return clean, nil
@@ -587,7 +588,8 @@ func (r *Runtime) copyPath(rootPath string, req protocol.MoveCopyRequest) (any, 
 	// Refuse to copy a directory into itself. Apart from being surprising to
 	// callers, doing so would make a walk observe the files being created and
 	// could grow without bound.
-	if target == source || (info.IsDir() && pathIsDescendant(target, source)) {
+	samePath, relErr := filepath.Rel(source, target)
+	if (relErr == nil && samePath == ".") || (info.IsDir() && pathIsDescendant(target, source)) {
 		return nil, errors.New("target is inside source directory")
 	}
 	// Root.Lstat lets us fail closed for symbolic links instead of copying a
@@ -626,7 +628,7 @@ func copyDirectory(root *os.Root, source, target string, mode os.FileMode) error
 	if err := root.MkdirAll(target, mode); err != nil {
 		return err
 	}
-	return fs.WalkDir(root.FS(), source, func(path string, entry fs.DirEntry, walkErr error) error {
+	return fs.WalkDir(root.FS(), filepath.ToSlash(source), func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -754,7 +756,7 @@ func (r *Runtime) searchFiles(rootPath string, req protocol.SearchRequest) (any,
 		Text string `json:"text"`
 	}
 	var matches []match
-	err = fs.WalkDir(root.FS(), base, func(path string, entry fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root.FS(), filepath.ToSlash(base), func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
@@ -845,12 +847,12 @@ func (r *Runtime) runCommand(ctx context.Context, rootPath string, req protocol.
 	stdout := &limitedBuffer{limit: MaxCommandOut}
 	stderr := &limitedBuffer{limit: MaxCommandOut}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	err = cmd.Start()
+	cleanup, err := startShellCommand(cmd)
 	if err != nil {
 		return nil, err
 	}
 	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
+	go func() { err := cmd.Wait(); cleanup(); waitDone <- err }()
 	timedOut := false
 	select {
 	case err = <-waitDone:
@@ -881,15 +883,23 @@ func (r *Runtime) runCommand(ctx context.Context, rootPath string, req protocol.
 	return result, nil
 }
 
+func environmentKey(key string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(key)
+	}
+	return key
+}
+
 func mergedEnv(extra map[string]string) []string {
 	values := make(map[string]string)
 	for _, item := range os.Environ() {
 		key, value, ok := strings.Cut(item, "=")
 		if ok && key != "" {
-			values[key] = value
+			values[environmentKey(key)] = value
 		}
 	}
 	for k, v := range extra {
+		k = environmentKey(k)
 		if k == "MCPC_LUNA_PRIVATE_KEY" || k == "MCPC_LUNA_TOKEN" || k == "" || strings.ContainsAny(k, "=\x00") {
 			continue
 		}
@@ -976,7 +986,8 @@ func (r *Runtime) startProcess(projectID, mountID, rootPath string, req protocol
 	if err != nil {
 		return protocol.ProcessInfo{}, err
 	}
-	if err := cmd.Start(); err != nil {
+	cleanup, err := startShellCommand(cmd)
+	if err != nil {
 		return protocol.ProcessInfo{}, err
 	}
 	started := time.Now().UTC()
@@ -986,6 +997,7 @@ func (r *Runtime) startProcess(projectID, mountID, rootPath string, req protocol
 		r.mu.Unlock()
 		killProcessGroup(cmd)
 		_ = cmd.Wait()
+		cleanup()
 		return protocol.ProcessInfo{}, errors.New("runtime is closed")
 	}
 	r.processes[id] = process
@@ -995,6 +1007,7 @@ func (r *Runtime) startProcess(projectID, mountID, rootPath string, req protocol
 	go copyToRing(stderr, cmdStderr)
 	go func() {
 		err := cmd.Wait()
+		cleanup()
 		process.mu.Lock()
 		process.info.Running = false
 		if err != nil {
@@ -1015,7 +1028,8 @@ func setEnv(env []string, key, value string) []string {
 	prefix := key + "="
 	out := make([]string, 0, len(env)+1)
 	for _, item := range env {
-		if strings.HasPrefix(item, prefix) {
+		name, _, _ := strings.Cut(item, "=")
+		if environmentKey(name) == environmentKey(key) {
 			continue
 		}
 		out = append(out, item)

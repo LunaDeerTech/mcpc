@@ -211,6 +211,7 @@ func stopInstance(configPath string) error {
 	if err != nil {
 		return err
 	}
+	defer process.Release()
 	if status.PID == os.Getpid() {
 		return errors.New("cannot stop the current Luna process from itself")
 	}
@@ -314,4 +315,16 @@ func Start(configPath, version, executable string) (int, error) {
 
 func stateLogPath(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), "luna.err")
+}
+
+type multiCloser struct{ files []*os.File }
+
+func (m *multiCloser) Close() error {
+	var first error
+	for _, file := range m.files {
+		if err := file.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }

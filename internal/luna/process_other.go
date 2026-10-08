@@ -1,4 +1,4 @@
-//go:build !darwin && !linux
+//go:build !darwin && !linux && !windows
 
 package luna
 
@@ -20,4 +20,8 @@ func killProcessGroup(cmd *exec.Cmd) {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+}
+
+func startShellCommand(cmd *exec.Cmd) (func(), error) {
+	return func() {}, cmd.Start()
 }

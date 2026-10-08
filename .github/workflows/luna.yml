@@ -1,0 +1,22 @@
+name: Luna platform tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/luna
+      - run: go build ./cmd/mcpc-luna
+      - name: Windows installer integration
+        if: runner.os == 'Windows'
+        run: go test ./internal/terra -run TestWindowsInstaller -timeout 3m

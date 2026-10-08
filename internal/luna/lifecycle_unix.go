@@ -172,15 +172,3 @@ func detachedRunCommand(executable, configPath string) (*exec.Cmd, logCloser, er
 	// small closer that releases both descriptors in the parent after Start.
 	return cmd, &multiCloser{files: []*os.File{stdout, stderr}}, nil
 }
-
-type multiCloser struct{ files []*os.File }
-
-func (m *multiCloser) Close() error {
-	var first error
-	for _, file := range m.files {
-		if err := file.Close(); err != nil && first == nil {
-			first = err
-		}
-	}
-	return first
-}

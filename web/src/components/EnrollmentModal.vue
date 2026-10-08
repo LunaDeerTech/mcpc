@@ -1,20 +1,31 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import AppModal from "./AppModal.vue";
 import CopyButton from "./CopyButton.vue";
 import ValueField from "./ValueField.vue";
 const props = defineProps<{
-  result: { token: string; install_command: string } | null;
+  result: {
+    token: string;
+    install_command: string;
+    windows_install_command?: string;
+  } | null;
   name: string;
   lunaId: string;
 }>();
 const emit = defineEmits<{ close: [] }>();
+const target = ref("unix");
+const command = computed(() =>
+  target.value === "windows"
+    ? props.result?.windows_install_command || ""
+    : props.result?.install_command || "",
+);
 const copied = ref(false),
   confirmClose = ref(false);
 watch(
   () => props.result,
   () => {
     copied.value = false;
+    target.value = "unix";
     confirmClose.value = false;
   },
 );
@@ -36,19 +47,30 @@ function close() {
       <p class="success-banner">
         安装命令已生成，有效期 15 分钟，仅可使用一次。
       </p>
+      <label v-if="result.windows_install_command"
+        >目标系统
+        <select v-model="target" @change="copied = false">
+          <option value="unix">macOS / Linux</option>
+          <option value="windows">Windows（PowerShell）</option>
+        </select>
+      </label>
       <div class="command-block">
         <div class="command-heading">
           <strong>安装命令</strong
           ><CopyButton
-            :value="result.install_command"
+            :value="command"
             label="复制命令"
             @copied="copied = true"
           />
         </div>
-        <code tabindex="0">{{ result.install_command }}</code>
+        <code tabindex="0">{{ command }}</code>
       </div>
       <ol class="install-steps">
-        <li>在目标 Mac 或 Linux 电脑的终端运行安装命令。</li>
+        <li>
+          在目标电脑的{{
+            target === "windows" ? " PowerShell " : "终端"
+          }}运行安装命令。
+        </li>
         <li>运行完成后查看设备状态，确认 Luna 已在线。</li>
       </ol>
       <RouterLink class="text-link" :to="`/lunas/${lunaId}`" target="_blank"

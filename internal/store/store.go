@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -818,8 +819,8 @@ const (
 )
 
 func defaultMountAlias(value string) string {
-	cleaned := filepath.Clean(strings.TrimSpace(value))
-	base := filepath.Base(cleaned)
+	cleaned := protocol.CleanMountPath(strings.TrimSpace(value))
+	base := protocol.MountBaseName(cleaned)
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		return "root"
 	}
@@ -861,10 +862,10 @@ func (s *Store) AddMount(projectID, lunaID, path string, canRead, canWrite, canE
 func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description string, canRead, canWrite, canExec, canHTTP bool, tunnel ...bool) (*Mount, error) {
 	canTunnel := len(tunnel) > 0 && tunnel[0]
 	path = strings.TrimSpace(path)
-	if path == "" || !filepath.IsAbs(path) {
+	if path == "" || !protocol.IsAbsoluteMountPath(path) {
 		return nil, errors.New("mount path must be absolute")
 	}
-	path = filepath.Clean(path)
+	path = protocol.CleanMountPath(path)
 	alias, description, err := normalizeMountMetadata(path, alias, description)
 	if err != nil {
 		return nil, err

@@ -140,6 +140,7 @@ export interface EnrollmentResult {
   luna: Luna;
   token: string;
   install_command: string;
+  windows_install_command?: string;
 }
 
 export interface SessionResult {

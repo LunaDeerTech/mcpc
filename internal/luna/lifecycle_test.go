@@ -20,7 +20,7 @@ func TestInstanceLockIsExclusiveAndReleased(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && status.Mode().Perm() != 0o600 {
 		t.Fatalf("state file permissions: %o", status.Mode().Perm())
 	}
 	running, err := Status(configPath, "test-1")
@@ -61,6 +61,9 @@ func TestLifecyclePathsNormalizeSymlinkedConfig(t *testing.T) {
 	}
 	linkPath := filepath.Join(dir, "link.json")
 	if err := os.Symlink(realPath, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
 		t.Fatal(err)
 	}
 	realNormalized, realLock, realState, err := lifecyclePaths(realPath)
@@ -77,6 +80,9 @@ func TestLifecyclePathsNormalizeSymlinkedConfig(t *testing.T) {
 }
 
 func TestLegacyProcessIsReportedAndStopped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell fixture")
+	}
 	dir := t.TempDir()
 	config := filepath.Join(dir, "config.json")
 	legacy := filepath.Join(dir, "mcpc-luna-legacy")
@@ -109,6 +115,9 @@ func TestLegacyProcessIsReportedAndStopped(t *testing.T) {
 }
 
 func TestStopLeavesDifferentConfigurationRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell fixture")
+	}
 	dir := t.TempDir()
 	configA := filepath.Join(dir, "a.json")
 	configB := filepath.Join(dir, "b.json")

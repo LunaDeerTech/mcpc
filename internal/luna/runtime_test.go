@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -71,6 +72,9 @@ func TestRuntimeCopyDirectoryAndRejectSymlink(t *testing.T) {
 	}
 
 	if err := os.Symlink(filepath.Join(root, "outside"), filepath.Join(root, "link")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
 		t.Fatal(err)
 	}
 	symlinkResult := r.Handle(context.Background(), "copy_path", protocol.Request{MountPath: root, Permissions: map[string]bool{"write": true}, Payload: mustPayload(protocol.MoveCopyRequest{Source: "link", Target: "link-copy"})})
@@ -100,6 +104,9 @@ func TestRuntimeRejectsSymlinkEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
 		t.Fatal(err)
 	}
 	r := NewRuntime()
@@ -114,11 +121,15 @@ func TestRuntimeCommandTimeoutKillsProcessGroup(t *testing.T) {
 	r := NewRuntime()
 	defer r.Close()
 	started := time.Now()
+	command := "sleep 10 & wait"
+	if runtime.GOOS == "windows" {
+		command = "ping -n 11 127.0.0.1 >NUL"
+	}
 	result := r.Handle(context.Background(), "run_command", protocol.Request{
 		MountPath:   t.TempDir(),
 		Permissions: map[string]bool{"execute": true},
 		Payload: mustPayload(protocol.RunCommandRequest{
-			Command: "sleep 10 & wait",
+			Command: command,
 			Timeout: 1,
 		}),
 	})

@@ -135,10 +135,11 @@ export const renameLuna = (id: string, name: string) =>
 export const deleteLuna = (id: string) =>
   api<{ deleted: boolean }>(`/api/v1/lunas/${id}`, { method: "DELETE" });
 export const rotateLunaToken = (id: string) =>
-  api<{ token: string; install_command: string }>(
-    `/api/v1/lunas/${id}/rotate-token`,
-    { method: "POST" },
-  );
+  api<{
+    token: string;
+    install_command: string;
+    windows_install_command?: string;
+  }>(`/api/v1/lunas/${id}/rotate-token`, { method: "POST" });
 export const revokeLuna = (id: string) =>
   api<{ revoked: boolean }>(`/api/v1/lunas/${id}/revoke`, { method: "POST" });
 export const browseLuna = (id: string, absolutePath: string) =>

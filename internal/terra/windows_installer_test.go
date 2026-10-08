@@ -90,16 +90,18 @@ if (!$script:InstallerRequested) { throw 'Console command did not download the i
 	if output, err := run(enrollment.Token); err != nil {
 		t.Fatalf("install: %v\n%s", err, output)
 	}
-	initial, err := os.ReadFile(config)
+	initial, err := luna.Load(config, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if output, err := run(""); err != nil {
 		t.Fatalf("upgrade: %v\n%s", err, output)
 	}
-	updated, err := os.ReadFile(config)
-	if err != nil || string(initial) != string(updated) {
-		t.Fatalf("upgrade changed device identity: %v", err)
+	updated, err := luna.Load(config, "test")
+	// The policy cache can rewrite JSON field ordering after connection. An
+	// upgrade must preserve the actual identity and settings, not formatting.
+	if err != nil || initial.Config != updated.Config {
+		t.Fatalf("upgrade changed device identity or settings: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for !server.broker.Online(enrollment.Luna.ID) && time.Now().Before(deadline) {

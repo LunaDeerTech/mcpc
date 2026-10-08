@@ -269,6 +269,13 @@ VALUES('legacy-audit', '2026-09-09T00:00:00Z', 'legacy-project', 'legacy-runtime
 	if runtimeMount.Alias != "runtime" || runtimeMount.Description != "" || runtimeMount.LunaName != "Legacy Desk" {
 		t.Fatalf("legacy runtime mount was not backfilled: %#v", runtimeMount)
 	}
+	if runtimeMount.CanComputer || rootMount.CanComputer {
+		t.Fatal("migration must not enable desktop access on existing mounts")
+	}
+	var legacyScope string
+	if err := s.DB().QueryRow(`SELECT scope FROM oauth_tokens WHERE token_hash='legacy-access'`).Scan(&legacyScope); err != nil || legacyScope != "files.read" {
+		t.Fatalf("migration changed legacy OAuth scopes: %q, %v", legacyScope, err)
+	}
 	if rootMount.Alias != "root" {
 		t.Fatalf("legacy root mount should use root alias: %#v", rootMount)
 	}
@@ -301,7 +308,7 @@ VALUES('legacy-audit', '2026-09-09T00:00:00Z', 'legacy-project', 'legacy-runtime
 	if replayCount != 0 {
 		t.Fatalf("legacy OAuth replay count should start at zero: %d", replayCount)
 	}
-	for _, version := range []int{7, 8, 9} {
+	for _, version := range []int{7, 8, 9, 10} {
 		var count int
 		if err := s.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version=?`, version).Scan(&count); err != nil {
 			t.Fatal(err)
@@ -614,5 +621,70 @@ func TestWindowsMountPathsOnTerra(t *testing.T) {
 		if mount.Path != path || (mount.Alias != "Projects" && mount.Alias != "work") {
 			t.Fatalf("Windows mount: %#v", mount)
 		}
+	}
+}
+
+func TestComputerPermissionPersistenceAndRevocation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "computer.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			s.Close()
+		}
+	}()
+	luna, err := s.CreateLuna("Desktop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := s.CreateProject("Desktop project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := s.AddMount(project.ID, luna.Luna.ID, "/plain", true, false, false, false)
+	if err != nil || plain.CanComputer {
+		t.Fatalf("new mounts must default to no desktop access: %#v, %v", plain, err)
+	}
+	mount, err := s.AddMountWithMetadata(project.ID, luna.Luna.ID, "/desktop", "Desktop", "", false, false, false, false, false, true)
+	if err != nil || !mount.CanComputer || mount.CanTunnel {
+		t.Fatalf("desktop-only mount was not persisted: %#v, %v", mount, err)
+	}
+	if err := s.UpdateMount(mount.ID, "Renamed", "older client", false, false, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMountPermissions(mount.ID, true, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts, err := s.ListMounts(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, listed := range mounts {
+		if listed.ID == mount.ID {
+			found = true
+			if !listed.CanComputer || listed.Alias != "Renamed" || !listed.CanRead {
+				t.Fatalf("older clients or reopening lost desktop permission: %#v", listed)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("desktop mount was omitted from list")
+	}
+	if err := s.UpdateMount(mount.ID, "Renamed", "", true, false, false, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	mount, err = s.GetMount(mount.ID)
+	if err != nil || mount.CanComputer {
+		t.Fatalf("explicit desktop revocation did not persist: %#v, %v", mount, err)
 	}
 }

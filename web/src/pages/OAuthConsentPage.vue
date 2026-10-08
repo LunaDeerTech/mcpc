@@ -5,6 +5,7 @@ import {
   FilePenLine,
   Terminal,
   Globe,
+  Monitor,
   AlertTriangle,
 } from "lucide-vue-next";
 import { ref, onMounted, computed, nextTick } from "vue";
@@ -89,6 +90,12 @@ const labels: Record<
     description: "以 Luna 所在系统用户的完整权限运行命令",
     icon: Terminal,
   },
+  "computer.use": {
+    label: "桌面操作",
+    description:
+      "截图并操作 Luna 当前用户的鼠标和键盘，权限覆盖整个桌面，不受挂载目录限制；需设备已登录桌面并授予系统权限",
+    icon: Monitor,
+  },
   "http.fetch": {
     label: "本地服务访问",
     description: "访问 Luna 托管进程提供的本地 HTTP 服务",
@@ -145,7 +152,9 @@ onMounted(check);
             v-for="scope in context.scopes"
             :key="scope"
             class="scope-row"
-            :class="{ risky: scope === 'commands.execute' }"
+            :class="{
+              risky: scope === 'commands.execute' || scope === 'computer.use',
+            }"
           >
             <component :is="labels[scope]?.icon || AlertTriangle" :size="20" />
             <div>

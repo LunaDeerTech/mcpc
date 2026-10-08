@@ -37,7 +37,11 @@ const (
 var allowedScopes = map[string]bool{
 	"files.read":       true,
 	"files.write":      true,
-	"commands.execute": true, "http.fetch": true, "tunnels.manage": true}
+	"commands.execute": true,
+	"http.fetch":       true,
+	"tunnels.manage":   true,
+	"computer.use":     true,
+}
 
 type Service struct {
 	Store               *store.Store
@@ -219,7 +223,7 @@ func (a *Service) ProtectedResourceMetadata(projectID string) map[string]any {
 }
 
 func scopeList() []string {
-	return []string{"files.read", "files.write", "commands.execute", "http.fetch", "tunnels.manage"}
+	return []string{"files.read", "files.write", "commands.execute", "http.fetch", "tunnels.manage", "computer.use"}
 }
 
 // ProjectMCPTokenScope is the default scope granted to the manually managed

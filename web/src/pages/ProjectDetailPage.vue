@@ -198,9 +198,16 @@ const editChanged = computed(() =>
     editMount.value &&
     (editAlias.value !== editMount.value.alias ||
       editDescription.value !== editMount.value.description ||
-      (["read", "write", "execute", "http_fetch", "tunnel"] as const).some(
-        (k) => editPermissions.value[k] !== editMount.value![k],
-      )),
+      (
+        [
+          "read",
+          "write",
+          "execute",
+          "http_fetch",
+          "tunnel",
+          "computer_use",
+        ] as const
+      ).some((k) => editPermissions.value[k] !== editMount.value![k])),
   ),
 );
 function openEdit(m: Mount) {
@@ -213,6 +220,7 @@ function openEdit(m: Mount) {
     execute: m.execute,
     http_fetch: m.http_fetch,
     tunnel: m.tunnel,
+    computer_use: m.computer_use,
   };
   editError.value = "";
   removeOpen.value = false;
@@ -822,8 +830,9 @@ async function destroyTunnel() {
           轮换后，当前令牌会立即失效；已经配置该令牌的客户端需要更新凭证。
         </p>
         <p>
-          令牌默认包含项目 MCP 的完整 scope，但每个挂载目录的读写、执行、HTTP
-          和隧道权限仍会继续生效。
+          新生成的令牌包含项目 MCP 的完整
+          scope；已有令牌需重新生成才能获得桌面操作
+          scope。每个挂载的读写、执行、桌面操作、HTTP 和隧道权限仍会继续生效。
         </p>
         <p class="muted">
           令牌不会自动过期；如有泄露风险，请在这里轮换或撤销。服务端只保存令牌的

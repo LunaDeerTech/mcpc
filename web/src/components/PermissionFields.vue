@@ -6,6 +6,7 @@ type Permissions = {
   execute: boolean;
   http_fetch: boolean;
   tunnel: boolean;
+  computer_use: boolean;
 };
 const props = defineProps<{ modelValue: Permissions; disabled?: boolean }>();
 const emit = defineEmits<{ "update:modelValue": [value: Permissions] }>();
@@ -27,6 +28,12 @@ const items = [
     label: "公网隧道",
     description: "允许将 MCPC 托管进程临时暴露到公网",
   },
+  {
+    key: "computer_use",
+    label: "桌面操作",
+    description:
+      "允许截图、鼠标和键盘操作，覆盖 Luna 当前用户的整个桌面，不受挂载目录限制",
+  },
 ] as const;
 function update(key: keyof Permissions, value: boolean) {
   emit("update:modelValue", { ...props.modelValue, [key]: value });
@@ -42,13 +49,23 @@ function update(key: keyof Permissions, value: boolean) {
         :model-value="modelValue[item.key]"
         :label="item.label"
         :description="item.description"
-        :danger="item.key === 'execute' || item.key === 'tunnel'"
+        :danger="
+          item.key === 'execute' ||
+          item.key === 'tunnel' ||
+          item.key === 'computer_use'
+        "
         :disabled="disabled"
         @update:model-value="update(item.key, $event)"
       />
     </div>
+    <p v-if="modelValue.computer_use" class="inline-warning">
+      需要 Luna
+      所在设备已登录桌面并授予系统截图和输入权限。已有客户端凭据需重新授权
+      computer.use 或生成新令牌。
+    </p>
     <p v-if="modelValue.execute || modelValue.tunnel" class="inline-warning">
-      执行权限可运行任意命令；公网隧道会生成无需登录即可访问的临时 bearer URL。请仅向可信项目开放。
+      执行权限可运行任意命令；公网隧道会生成无需登录即可访问的临时 bearer
+      URL。请仅向可信项目开放。
     </p>
   </fieldset>
 </template>

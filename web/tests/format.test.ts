@@ -39,6 +39,7 @@ describe("display contracts", () => {
       execute: false,
       http_fetch: false,
       tunnel: false,
+      computer_use: false,
     });
     expect(
       hasPermission({
@@ -47,8 +48,20 @@ describe("display contracts", () => {
         execute: false,
         http_fetch: false,
         tunnel: false,
+        computer_use: false,
       }),
     ).toBe(false);
+  });
+
+  it("recognizes desktop-only permission and keeps it disabled by default", () => {
+    expect(initialPermissions().computer_use).toBe(false);
+    expect(
+      hasPermission({
+        ...initialPermissions(),
+        read: false,
+        computer_use: true,
+      }),
+    ).toBe(true);
   });
 
   it("validates absolute paths for the selected device", () => {

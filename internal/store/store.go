@@ -70,6 +70,7 @@ type Mount struct {
 	CanExec     bool   `json:"execute"`
 	CanHTTP     bool   `json:"http_fetch"`
 	CanTunnel   bool   `json:"tunnel"`
+	CanComputer bool   `json:"computer_use"`
 }
 
 type Tunnel struct {
@@ -182,6 +183,7 @@ CREATE TABLE IF NOT EXISTS project_mounts (
   can_exec INTEGER NOT NULL DEFAULT 0,
   can_http INTEGER NOT NULL DEFAULT 0,
   can_tunnel INTEGER NOT NULL DEFAULT 0,
+  can_computer INTEGER NOT NULL DEFAULT 0,
   UNIQUE(project_id, luna_id, path)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS project_mounts_canonical_unique ON project_mounts(project_id, luna_id, lower(path));
@@ -278,7 +280,10 @@ CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DES
 	if err := s.migrateOAuthTokens(); err != nil {
 		return err
 	}
-	return s.migrateMCPTokens()
+	if err := s.migrateMCPTokens(); err != nil {
+		return err
+	}
+	return s.migrateComputerPermission()
 }
 
 func (s *Store) migrateAuditEvents() error {
@@ -399,6 +404,49 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
 	}
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(9,?)`, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+// migrateComputerPermission intentionally leaves all existing mounts disabled.
+// Adding a desktop permission never expands previously issued token scopes.
+func (s *Store) migrateComputerPermission() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`PRAGMA table_info(project_mounts)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "can_computer" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !found {
+		if _, err := tx.Exec(`ALTER TABLE project_mounts ADD COLUMN can_computer INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(10,?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) migrateTunnelPermission() error {
@@ -859,8 +907,9 @@ func (s *Store) AddMount(projectID, lunaID, path string, canRead, canWrite, canE
 	return s.AddMountWithMetadata(projectID, lunaID, path, "", "", canRead, canWrite, canExec, canHTTP, false)
 }
 
-func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description string, canRead, canWrite, canExec, canHTTP bool, tunnel ...bool) (*Mount, error) {
-	canTunnel := len(tunnel) > 0 && tunnel[0]
+// AddMountWithMetadata accepts optional tunnel and computer-use permissions, in that order.
+func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description string, canRead, canWrite, canExec, canHTTP bool, permissions ...bool) (*Mount, error) {
+	canTunnel := len(permissions) > 0 && permissions[0]
 	path = strings.TrimSpace(path)
 	if path == "" || !protocol.IsAbsoluteMountPath(path) {
 		return nil, errors.New("mount path must be absolute")
@@ -870,8 +919,8 @@ func (s *Store) AddMountWithMetadata(projectID, lunaID, path, alias, description
 	if err != nil {
 		return nil, err
 	}
-	m := &Mount{ID: uuid.NewString(), ProjectID: projectID, LunaID: lunaID, Path: path, Alias: alias, Description: description, CanRead: canRead, CanWrite: canWrite, CanExec: canExec, CanHTTP: canHTTP, CanTunnel: canTunnel}
-	_, err = s.db.Exec(`INSERT INTO project_mounts(id,project_id,luna_id,path,alias,description,can_read,can_write,can_exec,can_http,can_tunnel) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ProjectID, m.LunaID, m.Path, m.Alias, m.Description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), boolInt(canTunnel))
+	m := &Mount{ID: uuid.NewString(), ProjectID: projectID, LunaID: lunaID, Path: path, Alias: alias, Description: description, CanRead: canRead, CanWrite: canWrite, CanExec: canExec, CanHTTP: canHTTP, CanTunnel: canTunnel, CanComputer: len(permissions) > 1 && permissions[1]}
+	_, err = s.db.Exec(`INSERT INTO project_mounts(id,project_id,luna_id,path,alias,description,can_read,can_write,can_exec,can_http,can_tunnel,can_computer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ProjectID, m.LunaID, m.Path, m.Alias, m.Description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), boolInt(canTunnel), boolInt(m.CanComputer))
 	if err != nil {
 		return nil, fmt.Errorf("add mount: %w", err)
 	}
@@ -887,20 +936,20 @@ func boolInt(v bool) int {
 
 func (s *Store) GetMount(id string) (*Mount, error) {
 	var m Mount
-	var r, w, x, h, t int
-	err := s.db.QueryRow(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t)
+	var r, w, x, h, t, c int
+	err := s.db.QueryRow(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(m.Alias) == "" {
 		m.Alias = defaultMountAlias(m.Path)
 	}
-	m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP, m.CanTunnel = r != 0, w != 0, x != 0, h != 0, t != 0
+	m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP, m.CanTunnel, m.CanComputer = r != 0, w != 0, x != 0, h != 0, t != 0, c != 0
 	return &m, nil
 }
 
 func (s *Store) ListMounts(projectID string) ([]Mount, error) {
-	rows, err := s.db.Query(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
+	rows, err := s.db.Query(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -908,14 +957,14 @@ func (s *Store) ListMounts(projectID string) ([]Mount, error) {
 	out := make([]Mount, 0)
 	for rows.Next() {
 		var m Mount
-		var r, w, x, h, t int
-		if err := rows.Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t); err != nil {
+		var r, w, x, h, t, c int
+		if err := rows.Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(m.Alias) == "" {
 			m.Alias = defaultMountAlias(m.Path)
 		}
-		m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP, m.CanTunnel = r != 0, w != 0, x != 0, h != 0, t != 0
+		m.CanRead, m.CanWrite, m.CanExec, m.CanHTTP, m.CanTunnel, m.CanComputer = r != 0, w != 0, x != 0, h != 0, t != 0, c != 0
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -926,8 +975,10 @@ func (s *Store) UpdateMountPermissions(id string, canRead, canWrite, canExec, ca
 	return err
 }
 
-func (s *Store) UpdateMount(id, alias, description string, canRead, canWrite, canExec, canHTTP bool, tunnel ...bool) error {
-	canTunnel := len(tunnel) > 0 && tunnel[0]
+// UpdateMount accepts optional tunnel and computer-use permissions, in that order.
+// Omitting computer-use preserves its current value for older API clients.
+func (s *Store) UpdateMount(id, alias, description string, canRead, canWrite, canExec, canHTTP bool, permissions ...bool) error {
+	canTunnel := len(permissions) > 0 && permissions[0]
 	mount, err := s.GetMount(id)
 	if err != nil {
 		return err
@@ -936,7 +987,16 @@ func (s *Store) UpdateMount(id, alias, description string, canRead, canWrite, ca
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE project_mounts SET alias=?,description=?,can_read=?,can_write=?,can_exec=?,can_http=?,can_tunnel=? WHERE id=?`, alias, description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), boolInt(canTunnel), id)
+	query := `UPDATE project_mounts SET alias=?,description=?,can_read=?,can_write=?,can_exec=?,can_http=?,can_tunnel=?`
+	args := []any{alias, description, boolInt(canRead), boolInt(canWrite), boolInt(canExec), boolInt(canHTTP), boolInt(canTunnel)}
+	// Older callers only supply tunnel. Preserve the desktop permission unless
+	// the caller explicitly supplies the second optional permission.
+	if len(permissions) > 1 {
+		query += `,can_computer=?`
+		args = append(args, boolInt(permissions[1]))
+	}
+	args = append(args, id)
+	_, err = s.db.Exec(query+` WHERE id=?`, args...)
 	return err
 }
 

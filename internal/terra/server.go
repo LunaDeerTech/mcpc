@@ -41,7 +41,7 @@ import (
 //go:embed assets/install.sh assets/install.ps1
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.4.5"
+const defaultVersion = "0.5.0"
 
 type Config struct {
 	ListenAddr       string
@@ -938,6 +938,20 @@ type toolFunc[In any] func(context.Context, *auth.Claims, string, In) (any, erro
 type projectContextKey struct{}
 
 func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mountID, operation, scope string, payload any) (any, error) {
+	raw, err := s.callRaw(ctx, claims, projectID, mountID, operation, scope, payload)
+	if err != nil {
+		return nil, err
+	}
+	var out any
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) callRaw(ctx context.Context, claims *auth.Claims, projectID, mountID, operation, scope string, payload any) (json.RawMessage, error) {
 	if claims == nil || !claims.Scopes[scope] {
 		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant " + scope}
 	}
@@ -952,11 +966,22 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 	if !s.mountAllows(mount, scope) {
 		return nil, codedError{"PERMISSION_DENIED", "mount permission is disabled"}
 	}
+	if scope == "computer.use" {
+		if !s.broker.Online(mount.LunaID) {
+			return nil, codedError{"LUNA_OFFLINE", "Luna is unavailable"}
+		}
+		if !s.broker.HasCapability(mount.LunaID, "computer_use") {
+			return nil, codedError{"COMPUTER_UNSUPPORTED", "upgrade and restart Luna to enable computer use"}
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	request := protocol.Request{ProjectID: projectID, MountID: mount.ID, MountPath: mount.Path, Permissions: map[string]bool{"read": mount.CanRead, "write": mount.CanWrite, "execute": mount.CanExec, "http_fetch": mount.CanHTTP, "tunnel": mount.CanTunnel}, Payload: raw}
+	request := protocol.Request{ProjectID: projectID, MountID: mount.ID, MountPath: mount.Path, Permissions: map[string]bool{"read": mount.CanRead, "write": mount.CanWrite, "execute": mount.CanExec, "http_fetch": mount.CanHTTP, "tunnel": mount.CanTunnel, "computer_use": mount.CanComputer}, Payload: raw}
 	callCtx := ctx
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -980,13 +1005,7 @@ func (s *Server) call(ctx context.Context, claims *auth.Claims, projectID, mount
 		}
 		return nil, codedError{code, response.Message}
 	}
-	var out any
-	if len(response.Payload) != 0 {
-		if err := json.Unmarshal(response.Payload, &out); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+	return response.Payload, nil
 }
 
 func (s *Server) mountAllows(mount *store.Mount, scope string) bool {
@@ -1001,6 +1020,8 @@ func (s *Server) mountAllows(mount *store.Mount, scope string) bool {
 		return mount.CanHTTP
 	case "tunnels.manage":
 		return mount.CanTunnel
+	case "computer.use":
+		return mount.CanComputer
 	default:
 		return false
 	}
@@ -1109,6 +1130,7 @@ func openWorldAnnotations() *mcp.ToolAnnotations {
 }
 
 func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *auth.Claims) {
+	addComputerTools(s, server, projectID, claims)
 	// The SDK passes a derived context to handlers. Wrap the server's tool
 	// callbacks by putting the request identity into the context they receive.
 	// Stateless requests have one server, so a small context-aware dispatcher is
@@ -1124,7 +1146,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 		}
 		out := make([]map[string]any, 0, len(mounts))
 		for _, m := range mounts {
-			out = append(out, map[string]any{"mount_id": m.ID, "display_name": m.Alias, "description": m.Description, "luna_id": m.LunaID, "luna_name": m.LunaName, "path": m.Path, "read": m.CanRead, "write": m.CanWrite, "execute": m.CanExec, "http_fetch": m.CanHTTP, "tunnel": m.CanTunnel, "online": s.broker.Online(m.LunaID)})
+			out = append(out, map[string]any{"mount_id": m.ID, "display_name": m.Alias, "description": m.Description, "luna_id": m.LunaID, "luna_name": m.LunaName, "path": m.Path, "read": m.CanRead, "write": m.CanWrite, "execute": m.CanExec, "http_fetch": m.CanHTTP, "tunnel": m.CanTunnel, "computer_use": m.CanComputer, "online": s.broker.Online(m.LunaID)})
 		}
 		return map[string]any{"project_id": p, "mounts": out}, nil
 	})
@@ -1363,7 +1385,7 @@ func decodeBody(r *http.Request, target any) error {
 		if len(vals) > 0 {
 			value := any(vals[0])
 			switch key {
-			case "read", "write", "execute", "http_fetch", "tunnel":
+			case "read", "write", "execute", "http_fetch", "tunnel", "computer_use":
 				value = strings.EqualFold(vals[0], "true") || vals[0] == "1" || strings.EqualFold(vals[0], "on")
 			}
 			data[key] = value
@@ -1857,6 +1879,7 @@ type mountRequest struct {
 	Execute     bool    `json:"execute"`
 	HTTPFetch   bool    `json:"http_fetch"`
 	Tunnel      bool    `json:"tunnel"`
+	ComputerUse *bool   `json:"computer_use"`
 }
 
 func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
@@ -1900,7 +1923,8 @@ func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
 	if req.Description != nil {
 		description = *req.Description
 	}
-	mount, err := s.store.AddMountWithMetadata(projectID, req.LunaID, path, alias, description, req.Read || (!req.Write && !req.Execute && !req.HTTPFetch && !req.Tunnel), req.Write, req.Execute, req.HTTPFetch, req.Tunnel)
+	computerUse := req.ComputerUse != nil && *req.ComputerUse
+	mount, err := s.store.AddMountWithMetadata(projectID, req.LunaID, path, alias, description, req.Read || (!req.Write && !req.Execute && !req.HTTPFetch && !req.Tunnel && !computerUse), req.Write, req.Execute, req.HTTPFetch, req.Tunnel, computerUse)
 	if err != nil {
 		auth.JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
@@ -1926,7 +1950,11 @@ func (s *Server) updateMount(w http.ResponseWriter, r *http.Request) {
 	if req.Description != nil {
 		description = *req.Description
 	}
-	if err := s.store.UpdateMount(mount.ID, alias, description, req.Read, req.Write, req.Execute, req.HTTPFetch, req.Tunnel); err != nil {
+	permissions := []bool{req.Tunnel}
+	if req.ComputerUse != nil {
+		permissions = append(permissions, *req.ComputerUse)
+	}
+	if err := s.store.UpdateMount(mount.ID, alias, description, req.Read, req.Write, req.Execute, req.HTTPFetch, permissions...); err != nil {
 		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1971,7 +1999,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 
 var lunaTemplate = template.Must(template.New("luna").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Luna.Name}} · MCPC</title><style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;background:#f7f8fa}.card{background:#fff;border:1px solid #dde2e8;border-radius:12px;padding:1rem;margin:1rem 0}input,button{font:inherit;padding:.5rem;margin:.2rem}button{background:#18202a;color:#fff;border:0;border-radius:6px}.danger{color:#9b1c1c}code{word-break:break-all}</style></head><body><p><a href="/">← dashboard</a></p><h1>{{.Luna.Name}}</h1><p><code>{{.Luna.ID}}</code></p><section class="card"><h2>Status</h2><p>{{if .Online}}online{{else}}offline{{end}}{{if .Luna.Revoked}} · revoked{{end}}</p><p>Platform: {{.Luna.OS}}/{{.Luna.Arch}} · Version: {{.Luna.Version}}</p><p>Last seen: {{.Luna.LastSeen}}</p></section><section class="card"><h2>Browse local directory</h2><form method="get" action="/api/v1/lunas/{{.Luna.ID}}/browse"><input name="path" placeholder="/absolute/path" required><button type="submit">Browse</button></form><p><small>The Luna must be online. The API response lists entries and the canonical path.</small></p></section><section class="card"><h2>Enrollment</h2><form method="post" action="/api/v1/lunas/{{.Luna.ID}}/rotate-token"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Rotate one-time install token</button></form><p class="danger"><small>Rotating invalidates any unused token. The response contains the new install command.</small></p></section><section class="card"><h2>Danger zone</h2><form method="post" action="/api/v1/lunas/{{.Luna.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Revoke Luna</button></form><p class="danger"><small>Revocation disconnects the agent and blocks future connections.</small></p></section></body></html>`))
 
-var projectTemplate = template.Must(template.New("project").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Project.Name}} · MCPC</title><style>body{font-family:system-ui,sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;background:#f7f8fa}.card{background:#fff;border:1px solid #dde2e8;border-radius:12px;padding:1rem;margin:1rem 0}input,select,button{font:inherit;padding:.5rem;margin:.2rem}button{background:#18202a;color:#fff;border:0;border-radius:6px}code{word-break:break-all}.danger{color:#9b1c1c}</style></head><body><p><a href="/">← dashboard</a></p><h1>{{.Project.Name}}</h1><p>MCP endpoint: <code>{{.PublicURL}}/mcp/{{.Project.ID}}</code></p><section class="card"><h2>Project settings</h2><form method="post" action="/api/v1/projects/{{.Project.ID}}"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="name" value="{{.Project.Name}}" required><button type="submit">Rename project</button></form><form method="post" action="/api/v1/projects/{{.Project.ID}}/delete"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Delete project</button></form></section><section class="card"><h2>Add mount</h2><form method="post" action="/api/v1/projects/{{.Project.ID}}/mounts"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><select name="luna_id" required>{{range .Lunas}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select><input name="path" placeholder="/absolute/path" required><label><input type="checkbox" name="read" value="true" checked> read</label><label><input type="checkbox" name="write" value="true"> write</label><label><input type="checkbox" name="execute" value="true"> execute</label><label><input type="checkbox" name="http_fetch" value="true"> http</label><label><input type="checkbox" name="tunnel" value="true"> tunnel</label><button>Add (Luna must be online)</button></form><p class="danger"><small>Execute grants arbitrary commands with the Luna user's full operating-system privileges.</small></p></section><section class="card"><h2>Mounts</h2>{{range .Mounts}}<div><p><strong>{{.LunaName}}:{{.Path}}</strong><br><small>{{.ID}}</small></p><form method="post" action="/api/v1/projects/{{$.Project.ID}}/mounts/{{.ID}}"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><label><input type="checkbox" name="read" value="true"{{if .CanRead}} checked{{end}}> read</label><label><input type="checkbox" name="write" value="true"{{if .CanWrite}} checked{{end}}> write</label><label><input type="checkbox" name="execute" value="true"{{if .CanExec}} checked{{end}}> execute</label><label><input type="checkbox" name="http_fetch" value="true"{{if .CanHTTP}} checked{{end}}> http</label><label><input type="checkbox" name="tunnel" value="true"{{if .CanTunnel}} checked{{end}}> tunnel</label><button type="submit">Save permissions</button></form><form method="post" action="/api/v1/projects/{{$.Project.ID}}/mounts/{{.ID}}/delete"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button type="submit">Remove mount</button></form></div>{{else}}<p>No mounts yet.</p>{{end}}</section></body></html>`))
+var projectTemplate = template.Must(template.New("project").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Project.Name}} · MCPC</title><style>body{font-family:system-ui,sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;background:#f7f8fa}.card{background:#fff;border:1px solid #dde2e8;border-radius:12px;padding:1rem;margin:1rem 0}input,select,button{font:inherit;padding:.5rem;margin:.2rem}button{background:#18202a;color:#fff;border:0;border-radius:6px}code{word-break:break-all}.danger{color:#9b1c1c}</style></head><body><p><a href="/">← dashboard</a></p><h1>{{.Project.Name}}</h1><p>MCP endpoint: <code>{{.PublicURL}}/mcp/{{.Project.ID}}</code></p><section class="card"><h2>Project settings</h2><form method="post" action="/api/v1/projects/{{.Project.ID}}"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="name" value="{{.Project.Name}}" required><button type="submit">Rename project</button></form><form method="post" action="/api/v1/projects/{{.Project.ID}}/delete"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit">Delete project</button></form></section><section class="card"><h2>Add mount</h2><form method="post" action="/api/v1/projects/{{.Project.ID}}/mounts"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><select name="luna_id" required>{{range .Lunas}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select><input name="path" placeholder="/absolute/path" required><label><input type="checkbox" name="read" value="true" checked> read</label><label><input type="checkbox" name="write" value="true"> write</label><label><input type="checkbox" name="execute" value="true"> execute</label><label><input type="checkbox" name="http_fetch" value="true"> http</label><label><input type="checkbox" name="tunnel" value="true"> tunnel</label><label>Desktop <select name="computer_use"><option value="false">Disabled</option><option value="true">Enabled (whole desktop)</option></select></label><button>Add (Luna must be online)</button></form><p class="danger"><small>Execute grants arbitrary commands with the Luna user's full operating-system privileges.</small></p></section><section class="card"><h2>Mounts</h2>{{range .Mounts}}<div><p><strong>{{.LunaName}}:{{.Path}}</strong><br><small>{{.ID}}</small></p><form method="post" action="/api/v1/projects/{{$.Project.ID}}/mounts/{{.ID}}"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><label><input type="checkbox" name="read" value="true"{{if .CanRead}} checked{{end}}> read</label><label><input type="checkbox" name="write" value="true"{{if .CanWrite}} checked{{end}}> write</label><label><input type="checkbox" name="execute" value="true"{{if .CanExec}} checked{{end}}> execute</label><label><input type="checkbox" name="http_fetch" value="true"{{if .CanHTTP}} checked{{end}}> http</label><label><input type="checkbox" name="tunnel" value="true"{{if .CanTunnel}} checked{{end}}> tunnel</label><label>Desktop <select name="computer_use"><option value="false"{{if not .CanComputer}} selected{{end}}>Disabled</option><option value="true"{{if .CanComputer}} selected{{end}}>Enabled (whole desktop)</option></select></label><button type="submit">Save permissions</button></form><form method="post" action="/api/v1/projects/{{$.Project.ID}}/mounts/{{.ID}}/delete"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button type="submit">Remove mount</button></form></div>{{else}}<p>No mounts yet.</p>{{end}}</section></body></html>`))
 
 func (s *Server) lunaPage(w http.ResponseWriter, r *http.Request) {
 	luna, err := s.store.GetLuna(chi.URLParam(r, "luna_id"))

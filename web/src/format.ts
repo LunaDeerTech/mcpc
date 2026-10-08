@@ -94,6 +94,7 @@ export function initialPermissions() {
     execute: false,
     http_fetch: false,
     tunnel: false,
+    computer_use: false,
   };
 }
 export function hasPermission(value: {
@@ -102,13 +103,15 @@ export function hasPermission(value: {
   execute: boolean;
   http_fetch: boolean;
   tunnel: boolean;
+  computer_use: boolean;
 }) {
   return (
     value.read ||
     value.write ||
     value.execute ||
     value.http_fetch ||
-    value.tunnel
+    value.tunnel ||
+    value.computer_use
   );
 }
 export function absolutePath(value: string, os?: string) {

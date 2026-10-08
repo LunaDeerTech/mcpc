@@ -26,6 +26,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/LunaDeerTech/mcpc/internal/computer"
 	"github.com/LunaDeerTech/mcpc/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -42,6 +43,7 @@ type Runtime struct {
 	mu        sync.RWMutex
 	writeMu   sync.Mutex
 	processes map[string]*managedProcess
+	computer  *computer.Controller
 	running   int
 	closed    bool
 }
@@ -65,7 +67,7 @@ type ringBuffer struct {
 }
 
 func NewRuntime() *Runtime {
-	return &Runtime{processes: make(map[string]*managedProcess)}
+	return &Runtime{processes: make(map[string]*managedProcess), computer: computer.New()}
 }
 
 // Close terminates all managed process groups. It is called when the Luna
@@ -121,6 +123,24 @@ func (r *Runtime) TunnelTarget(projectID, mountID, processID string) (int, error
 func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Request) protocol.Response {
 	if permission := requiredPermission(operation); permission != "" && !req.Permissions[permission] {
 		return failure("PERMISSION_DENIED", "operation is not enabled for this mount")
+	}
+	if operation == "computer_status" || operation == "computer_screenshot" || operation == "computer_action" {
+		if req.ProjectID == "" || req.MountID == "" {
+			return failure("INVALID_MOUNT", "project and mount identity are required for computer use")
+		}
+		var action protocol.ComputerActionRequest
+		if err := decode(req.Payload, &action); err != nil {
+			return failure("INVALID_ARGUMENT", err.Error())
+		}
+		result, err := r.computer.Handle(ctx, operation, action)
+		if err != nil {
+			return failure(errorCode(err), err.Error())
+		}
+		data, err := json.Marshal(result)
+		if err != nil {
+			return failure("ENCODE_ERROR", err.Error())
+		}
+		return protocol.Response{OK: true, Payload: data}
 	}
 	if req.MountPath == "" && operation != "list_processes" && operation != "list_mounts" {
 		return failure("INVALID_MOUNT", "mount path is required")
@@ -250,6 +270,8 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 
 func requiredPermission(operation string) string {
 	switch operation {
+	case "computer_status", "computer_screenshot", "computer_action":
+		return "computer_use"
 	case "list_directory", "stat_path", "read_file", "search_files":
 		return "read"
 	case "write_file", "apply_patch", "create_directory", "copy_path", "move_path", "delete_path":
@@ -278,6 +300,12 @@ func failure(code, message string) protocol.Response {
 
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, computer.ErrInvalidArgument):
+		return "INVALID_ARGUMENT"
+	case errors.Is(err, computer.ErrUnavailable):
+		return "DESKTOP_UNAVAILABLE"
+	case errors.Is(err, context.Canceled):
+		return "CANCELED"
 	case errors.Is(err, fs.ErrNotExist):
 		return "NOT_FOUND"
 	case errors.Is(err, fs.ErrPermission):

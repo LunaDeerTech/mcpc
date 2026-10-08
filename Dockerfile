@@ -13,13 +13,11 @@ COPY third_party/coder-websocket/websocket.go third_party/coder-websocket/websoc
 RUN go mod download
 COPY . .
 COPY --from=web /src/cmd/mcpc-terra/webdist ./cmd/mcpc-terra/webdist
-ARG MCPC_VERSION=0.4.5
-RUN mkdir -p /out/luna && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${MCPC_VERSION}" -o /out/mcpc-terra ./cmd/mcpc-terra && \
-    for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64; do \
-      os=${target%-*}; arch=${target#*-}; suffix=""; [ "$os" != "windows" ] || suffix=".exe"; \
-      GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${MCPC_VERSION}" -o /out/luna/mcpc-luna-$os-$arch$suffix ./cmd/mcpc-luna; \
-    done && (cd /out/luna && sha256sum mcpc-luna-* > SHA256SUMS)
+ARG MCPC_VERSION=0.5.0
+# The macOS CI job places signed native helpers in internal/computer/native/bin
+# before this Linux cross-build. The script fails explicitly if they are absent.
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${MCPC_VERSION}" -o /out/mcpc-terra ./cmd/mcpc-terra && \
+    MCPC_LUNA_DIR=/out/luna sh scripts/build-luna.sh
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certificates && rm -rf /var/lib/apt/lists/* && useradd --create-home --uid 10001 mcpc && mkdir -p /data /opt/mcpc/luna && chown -R mcpc:mcpc /data /opt/mcpc

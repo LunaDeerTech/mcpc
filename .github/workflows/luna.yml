@@ -15,8 +15,27 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - run: go test ./internal/luna
-      - run: go build ./cmd/mcpc-luna
+      - name: Compile embedded macOS helper
+        if: runner.os == 'macOS'
+        run: sh scripts/build-computer-helper.sh
+      - name: Install Xvfb for desktop integration tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Test Luna and computer backends
+        run: go test ./internal/luna ./internal/computer
+      - name: Backend regression and MCP desktop integration
+        if: runner.os == 'Linux'
+        run: |
+          go test -race ./...
+          go vet ./...
+      - name: Build Luna
+        if: runner.os != 'macOS'
+        run: go build ./cmd/mcpc-luna
+      - name: Test and build Luna with embedded macOS helper
+        if: runner.os == 'macOS'
+        run: |
+          go test -tags computer_helper ./internal/computer
+          MCPC_LUNA_TARGETS="darwin-amd64 darwin-arm64" sh scripts/build-luna.sh
       - name: Windows installer integration
         if: runner.os == 'Windows'
         run: go test ./internal/terra -run TestWindowsInstaller -timeout 3m

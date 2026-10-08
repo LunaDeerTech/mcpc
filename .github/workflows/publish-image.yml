@@ -21,12 +21,32 @@ env:
   RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
+  macos-computer-helpers:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compile and sign both native computer helpers
+        run: sh scripts/build-computer-helper.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-computer-helpers
+          path: internal/computer/native/bin/helper-darwin-*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
+    needs: macos-computer-helpers
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+
+      - name: Download native helpers for embedding in Luna
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-computer-helpers
+          path: internal/computer/native/bin
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4

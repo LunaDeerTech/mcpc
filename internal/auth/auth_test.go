@@ -723,3 +723,91 @@ func TestLoginPageDoesNotExposeUsernameField(t *testing.T) {
 		t.Fatalf("legacy login page should be password-only: %d %s", recorder.Code, body)
 	}
 }
+
+func TestComputerScopeDiscoveryAndExistingCredentialIsolation(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "computer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	project, err := db.CreateProject("Computer scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyScope := "files.read files.write commands.execute http.fetch tunnels.manage"
+	legacyPAT := "mcpc_pat_legacy"
+	if err := db.ReplaceMCPToken(context.Background(), project.ID, store.HashSecret(legacyPAT), legacyScope, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(db, "http://127.0.0.1:18180", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, metadata := range []map[string]any{svc.AuthorizationMetadata(), svc.ProtectedResourceMetadata(project.ID)} {
+		found := false
+		for _, scope := range metadata["scopes_supported"].([]string) {
+			found = found || scope == "computer.use"
+		}
+		if !found {
+			t.Fatal("computer.use must be discoverable")
+		}
+	}
+	if !validScopeString("computer.use") {
+		t.Fatal("computer.use must be accepted as an OAuth scope")
+	}
+	authenticate := func(raw, required string) (*Claims, error) {
+		r := httptest.NewRequest(http.MethodPost, "/mcp/"+project.ID, nil)
+		r.Header.Set("Authorization", "Bearer "+raw)
+		return svc.AuthenticateBearerContext(context.Background(), r, svc.ProjectResource(project.ID), required)
+	}
+	claims, err := authenticate(legacyPAT, "files.read")
+	if err != nil || claims.Scopes["computer.use"] {
+		t.Fatalf("old project token scope changed: %#v, %v", claims, err)
+	}
+	if _, err := authenticate(legacyPAT, "computer.use"); err == nil {
+		t.Fatal("old project token must not gain desktop access")
+	}
+	raw, _, err := svc.IssueMCPToken(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authenticate(raw, "computer.use"); err != nil {
+		t.Fatalf("new project token must include desktop scope: %v", err)
+	}
+
+	initial := httptest.NewRecorder()
+	svc.issueTokens(initial, "client", svc.ProjectResource(project.ID), legacyScope)
+	var payload struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		Scope        string `json:"scope"`
+	}
+	if err := json.Unmarshal(initial.Body.Bytes(), &payload); err != nil || payload.RefreshToken == "" {
+		t.Fatalf("initial OAuth response failed: %s", initial.Body.String())
+	}
+	if _, err := authenticate(payload.AccessToken, "computer.use"); err == nil {
+		t.Fatal("old OAuth token must not gain desktop access")
+	}
+	refresh := func(scope string) *httptest.ResponseRecorder {
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {payload.RefreshToken}, "client_id": {"client"}}
+		if scope != "" {
+			form.Set("scope", scope)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		svc.Token(w, r)
+		return w
+	}
+	expanded := refresh(legacyScope + " computer.use")
+	if expanded.Code != http.StatusBadRequest || !strings.Contains(expanded.Body.String(), "invalid_scope") {
+		t.Fatalf("refresh expanded old OAuth scope: %d %s", expanded.Code, expanded.Body.String())
+	}
+	refreshed := refresh("")
+	if err := json.Unmarshal(refreshed.Body.Bytes(), &payload); err != nil || refreshed.Code != http.StatusOK || payload.Scope != legacyScope {
+		t.Fatalf("default refresh must preserve original scopes: %d %s", refreshed.Code, refreshed.Body.String())
+	}
+	if _, err := authenticate(payload.AccessToken, "computer.use"); err == nil {
+		t.Fatal("refreshed old OAuth token must not gain desktop access")
+	}
+}

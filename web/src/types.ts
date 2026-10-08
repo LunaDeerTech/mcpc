@@ -46,6 +46,7 @@ export interface Mount {
   execute: boolean;
   http_fetch: boolean;
   tunnel: boolean;
+  computer_use: boolean;
 }
 
 export interface Tunnel {

@@ -18,6 +18,7 @@ import {
   listMounts,
   listProjects,
   listTunnels,
+  updateMount,
 } from "../src/api";
 
 const apiMocks = vi.hoisted(() => ({
@@ -28,6 +29,7 @@ const apiMocks = vi.hoisted(() => ({
   listMounts: vi.fn(),
   listProjects: vi.fn(),
   listTunnels: vi.fn(),
+  updateMount: vi.fn(),
 }));
 
 vi.mock("../src/api", async (importOriginal) => {
@@ -133,6 +135,84 @@ describe("ProjectDetailPage tunnels", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("saves and revokes desktop permission independently of directory permissions", async () => {
+    const desktopMount: Mount = {
+      id: "mount-id",
+      project_id: PROJECT_ID,
+      luna_id: luna.id,
+      luna_name: luna.name,
+      alias: "Desktop",
+      description: "",
+      path: "/desktop",
+      read: false,
+      write: false,
+      execute: false,
+      http_fetch: false,
+      tunnel: false,
+      computer_use: false,
+    };
+    vi.mocked(listMounts).mockImplementation(async () => [{ ...desktopMount }]);
+    vi.mocked(listTunnels).mockResolvedValue(page([], 1, 0));
+    vi.mocked(updateMount).mockImplementation(
+      async (_projectID, _mountID, payload) => {
+        desktopMount.computer_use = Boolean(payload.computer_use);
+        return { updated: true };
+      },
+    );
+    const { wrapper } = await mountPage();
+    const edit = async () => {
+      const button = wrapper
+        .findAll(".mounts-table button")
+        .find((node) => node.text().includes("编辑"));
+      expect(button).toBeDefined();
+      await button!.trigger("click");
+    };
+    await edit();
+    let modal = wrapper.get(".modal-stub");
+    const save = () =>
+      wrapper.get(".modal-stub .modal-stub-footer .button.primary");
+    expect(save().attributes("disabled")).toBeDefined();
+    expect(modal.text()).toContain("不受挂载目录限制");
+    await modal.get('[role="switch"][aria-label="桌面操作"]').trigger("click");
+    expect(modal.text()).toContain("系统截图和输入权限");
+    expect(modal.text()).not.toContain("此挂载当前不允许任何操作");
+    expect(save().attributes("disabled")).toBeUndefined();
+    await save().trigger("click");
+    await flushPromises();
+    expect(updateMount).toHaveBeenLastCalledWith(
+      PROJECT_ID,
+      desktopMount.id,
+      expect.objectContaining({
+        computer_use: true,
+        read: false,
+        execute: false,
+      }),
+    );
+    expect(wrapper.get(".mounts-table .permission-chips").text()).toBe(
+      "桌面操作",
+    );
+
+    await edit();
+    modal = wrapper.get(".modal-stub");
+    expect(
+      modal
+        .get('[role="switch"][aria-label="桌面操作"]')
+        .attributes("aria-checked"),
+    ).toBe("true");
+    await modal.get('[role="switch"][aria-label="桌面操作"]').trigger("click");
+    await save().trigger("click");
+    await flushPromises();
+    expect(updateMount).toHaveBeenLastCalledWith(
+      PROJECT_ID,
+      desktopMount.id,
+      expect.objectContaining({ computer_use: false }),
+    );
+    expect(wrapper.get(".mounts-table .permission-chips").text()).toBe(
+      "无权限",
+    );
+    wrapper.unmount();
   });
 
   it("switches between Bearer and OAuth connection instructions", async () => {

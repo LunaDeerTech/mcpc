@@ -50,7 +50,6 @@ type Connection struct {
 	lunaID        string
 	conn          *websocket.Conn
 	hello         protocol.Hello
-	writeMu       sync.Mutex
 	mu            sync.Mutex
 	pending       map[string]chan protocol.Envelope
 	done          chan struct{}
@@ -362,8 +361,8 @@ func (c *Connection) send(ctx context.Context, env protocol.Envelope) error {
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	// websocket.Write already serializes writers with a context-aware lock.
+	// An outer mutex would make cancellation wait behind a stalled writer.
 	return c.conn.Write(ctx, websocket.MessageText, data)
 }
 
@@ -417,10 +416,16 @@ func (b *Broker) Dispatch(ctx context.Context, lunaID, operation string, request
 		}
 		return out, nil
 	case <-ctx.Done():
-		_ = c.send(context.Background(), protocol.Envelope{Version: protocol.Version, Type: protocol.TypeCancel, RequestID: id})
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
+		// Deliver cancellation best-effort without extending the caller's
+		// deadline. Luna also enforces the deadline carried by the request.
+		go func() {
+			cancelCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = c.send(cancelCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeCancel, RequestID: id})
+		}()
 		// The request may already have reached Luna. Once dispatched, a
 		// disconnected or cancelled call cannot be safely replayed or reported
 		// as definitely not executed.

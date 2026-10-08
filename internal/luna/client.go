@@ -283,7 +283,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 	defer conn.Close(websocket.StatusNormalClosure, "agent stopping")
 	conn.SetReadLimit(8 << 20)
 	writer := &wsWriter{conn: conn}
-	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy"}, Processes: rt.Snapshot("", "")})
+	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy", "computer_use"}, Processes: rt.Snapshot("", "")})
 	helloCtx, helloCancel := context.WithTimeout(ctx, connectionAttemptLimit)
 	if err := writer.send(helloCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload}); err != nil {
 		helloCancel()

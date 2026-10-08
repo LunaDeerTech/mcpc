@@ -149,7 +149,7 @@ func resolvedKey(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
         for shifted in [false, true] {
             for code in UInt16(0)..<UInt16(128) {
                 var deadState: UInt32 = 0
-                var length: UniCharCount = 0
+                var length = 0
                 var characters = [UniChar](repeating: 0, count: 4)
                 let result = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown),
                     shifted ? UInt32(shiftKey >> 8) : 0, UInt32(LMGetKbdType()),

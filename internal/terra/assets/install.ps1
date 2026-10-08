@@ -35,7 +35,21 @@ try {
     $artifact = "mcpc-luna-windows-$arch.exe"
     $pattern = '(?m)^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($artifact) + '\r?$'
     $match = [regex]::Match($manifest, $pattern)
-    if (!$match.Success -or (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $match.Groups[1].Value) {
+    if (!$match.Success) {
+        throw 'Luna checksum mismatch; the installed binary has not been replaced'
+    }
+    # Use .NET directly: Get-FileHash may be unavailable when Windows
+    # PowerShell inherits a module path from PowerShell 7 or another host.
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($download)
+        $actualHash = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        $hasher.Dispose()
+    }
+    if ($actualHash -ne $match.Groups[1].Value) {
         throw 'Luna checksum mismatch; the installed binary has not been replaced'
     }
     $version = & $download version

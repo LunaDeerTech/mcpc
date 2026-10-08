@@ -62,7 +62,12 @@ func TestWindowsInstallerEnrollUpgradeRotateAndRejectBadChecksum(t *testing.T) {
 		t.Fatal(err)
 	}
 	installer := filepath.Join(dir, "install.ps1")
-	if err := os.WriteFile(installer, []byte(strings.ReplaceAll(string(script), "__MCPC_PUBLIC_URL__", powerShellQuote(httpServer.URL))), 0o600); err != nil {
+	installerScript := strings.ReplaceAll(string(script), "__MCPC_PUBLIC_URL__", powerShellQuote(httpServer.URL))
+	// Reproduce hosts where Get-FileHash is unavailable (for example Windows
+	// PowerShell inheriting PowerShell 7's module path). The installer must
+	// still verify checksums before replacing or stopping the running binary.
+	installerScript = strings.Replace(installerScript, "$ErrorActionPreference = 'Stop'", "$ErrorActionPreference = 'Stop'\nfunction Get-FileHash { throw 'Get-FileHash is unavailable in this host' }", 1)
+	if err := os.WriteFile(installer, []byte(installerScript), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run := func(token string) (string, error) {

@@ -12,7 +12,7 @@ import (
 	"github.com/LunaDeerTech/mcpc/internal/luna"
 )
 
-var version = "0.5.1"
+var version = "0.5.2"
 
 func main() {
 	command := "run"
@@ -102,6 +102,16 @@ func status(args []string) error {
 		fmt.Printf("Luna running (pid %d, version %s)\n", state.PID, runningVersion)
 	} else {
 		fmt.Println("Luna stopped")
+	}
+	if state.Running && state.KeepAwake != nil {
+		activity := "inactive"
+		if state.KeepAwake.Active {
+			activity = "active"
+		}
+		fmt.Printf("Keep-awake: %s (%s, managed by Terra)\n", state.KeepAwake.Mode, activity)
+		if state.KeepAwake.Reason != "" {
+			fmt.Println("Keep-awake reason:", state.KeepAwake.Reason)
+		}
 	}
 	return nil
 }

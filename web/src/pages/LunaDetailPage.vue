@@ -18,7 +18,7 @@ import {
   rotateLunaToken,
   revokeLuna,
 } from "../api";
-import type { DirectoryResult } from "../types";
+import type { DirectoryResult, KeepAwakeView } from "../types";
 import { usePageData } from "../composables/pageData";
 import { lunaStatus, platform, dateTime, absolutePath } from "../format";
 import PageHeader from "../components/PageHeader.vue";
@@ -32,6 +32,7 @@ import NameForm from "../components/NameForm.vue";
 import EnrollmentModal from "../components/EnrollmentModal.vue";
 import CopyButton from "../components/CopyButton.vue";
 import CommandPlatformPicker from "../components/CommandPlatformPicker.vue";
+import LunaKeepAwakeSettings from "../components/LunaKeepAwakeSettings.vue";
 import { useToast } from "../composables/toast";
 const route = useRoute(),
   router = useRouter(),
@@ -48,6 +49,9 @@ const {
   if (!item) throw new APIError("设备不存在", "NOT_FOUND", 404);
   return item;
 }, id);
+function keepAwakeUpdated(view: KeepAwakeView) {
+  if (luna.value) luna.value = { ...luna.value, keep_awake: view };
+}
 const renameOpen = ref(false),
   name = ref(""),
   renameError = ref(""),
@@ -319,6 +323,13 @@ async function action(kind: "rotate" | "revoke") {
         </div>
       </section>
       <section class="panel settings-panel">
+        <LunaKeepAwakeSettings
+          :key="luna.id"
+          :luna="luna"
+          :refresh="refresh"
+          :refreshing="loading"
+          @updated="keepAwakeUpdated"
+        />
         <div class="setting-row">
           <div>
             <h2>设备凭据</h2>

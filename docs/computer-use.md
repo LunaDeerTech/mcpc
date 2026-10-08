@@ -41,6 +41,11 @@ including sessions where an XWayland display is available. Select an X11 session
 at login to use the Linux backend. Linux's X11 API does not provide a portable
 lock-screen detector; use Luna in an unlocked desktop session.
 
+On Windows and macOS, Luna keeps the system and display awake while running by
+default. This prevents idle sleep during remote work; it does not unlock a
+device or override manual sleep or lid closure. See
+[keep-awake modes and diagnostics](keep-awake.md) to change this preference.
+
 On macOS, the native helper is embedded in Luna and extracted to a private,
 content-addressed path beneath `~/Library/Caches/mcpc/computer/`. The status
 diagnostic includes the exact helper path when permissions are missing. Grant

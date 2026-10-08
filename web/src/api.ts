@@ -5,6 +5,8 @@ import type {
   AuditCategory,
   AuditPage,
   EnrollmentResult,
+  KeepAwakeMode,
+  KeepAwakeView,
   Luna,
   Mount,
   MCPTokenResult,
@@ -142,6 +144,11 @@ export const rotateLunaToken = (id: string) =>
   }>(`/api/v1/lunas/${id}/rotate-token`, { method: "POST" });
 export const revokeLuna = (id: string) =>
   api<{ revoked: boolean }>(`/api/v1/lunas/${id}/revoke`, { method: "POST" });
+export const updateLunaKeepAwake = (id: string, mode: KeepAwakeMode) =>
+  api<KeepAwakeView>(`/api/v1/lunas/${id}/keep-awake`, {
+    method: "PATCH",
+    body: JSON.stringify({ mode }),
+  });
 export const browseLuna = (id: string, absolutePath: string) =>
   api<DirectoryResult>(
     `/api/v1/lunas/${id}/browse?path=${encodeURIComponent(absolutePath)}`,

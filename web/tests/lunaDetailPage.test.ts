@@ -3,7 +3,13 @@ import { enableAutoUnmount, flushPromises, mount } from "@vue/test-utils";
 import { defineComponent } from "vue";
 import { createMemoryHistory, createRouter } from "vue-router";
 import LunaDetailPage from "../src/pages/LunaDetailPage.vue";
-import { browseLuna, listLunas, rotateLunaToken } from "../src/api";
+import {
+  browseLuna,
+  listLunas,
+  rotateLunaToken,
+  updateLunaKeepAwake,
+} from "../src/api";
+import LunaKeepAwakeSettings from "../src/components/LunaKeepAwakeSettings.vue";
 import type { Luna } from "../src/types";
 
 vi.mock("../src/api", async (importOriginal) => {
@@ -13,6 +19,7 @@ vi.mock("../src/api", async (importOriginal) => {
     browseLuna: vi.fn(),
     listLunas: vi.fn(),
     rotateLunaToken: vi.fn(),
+    updateLunaKeepAwake: vi.fn(),
   };
 });
 
@@ -67,6 +74,46 @@ describe("LunaDetailPage platform commands", () => {
       configurable: true,
       value: { writeText },
     });
+  });
+
+  it("saves keep-awake settings from the detail page and refreshes the actual device result", async () => {
+    const wrapper = await mountPage({
+      keep_awake: {
+        mode: "display",
+        revision: 1,
+        capable: true,
+        status: { mode: "display", revision: 1, active: true, supported: true },
+      },
+    });
+    const desired = { mode: "system" as const, revision: 2, capable: true };
+    const applied = {
+      ...desired,
+      status: {
+        mode: "system" as const,
+        revision: 2,
+        active: true,
+        supported: true,
+      },
+    };
+    vi.mocked(updateLunaKeepAwake).mockResolvedValue(desired);
+    vi.mocked(listLunas).mockResolvedValue([
+      {
+        ...wrapper.getComponent(LunaKeepAwakeSettings).props("luna"),
+        keep_awake: applied,
+      },
+    ]);
+    const settings = wrapper.get(".keep-awake-settings");
+    await settings.get('input[value="system"]').setValue();
+    await settings.get("form").trigger("submit");
+    await flushPromises();
+    expect(updateLunaKeepAwake).toHaveBeenCalledWith(lunaID, "system");
+    expect(settings.get(".keep-awake-desired").text()).toContain(
+      "仅保持系统唤醒",
+    );
+    expect(settings.get(".keep-awake-status").text()).toContain("已生效");
+    expect(
+      settings.get('button[type="submit"]').attributes("disabled"),
+    ).toBeDefined();
   });
 
   it.each([

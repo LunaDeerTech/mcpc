@@ -10,6 +10,24 @@ export interface Luna {
   update_command?: string;
   unix_update_command?: string;
   windows_update_command?: string;
+  keep_awake?: KeepAwakeView;
+}
+
+export type KeepAwakeMode = "off" | "system" | "display";
+
+export interface KeepAwakeStatus {
+  mode: KeepAwakeMode;
+  revision: number;
+  active: boolean;
+  supported: boolean;
+  reason?: string;
+}
+
+export interface KeepAwakeView {
+  mode: KeepAwakeMode;
+  revision: number;
+  capable: boolean;
+  status?: KeepAwakeStatus;
 }
 
 export interface Project {

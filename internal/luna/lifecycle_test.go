@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
 )
 
 func TestInstanceLockIsExclusiveAndReleased(t *testing.T) {
@@ -191,7 +193,7 @@ func TestStatusKeepsStateForLiveUnconfirmedPID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeInstanceState(statePath, InstanceState{PID: process.Process.Pid, Version: "old", ConfigPath: normalized}); err != nil {
+	if err := writeInstanceState(statePath, InstanceState{PID: process.Process.Pid, Version: "old", ConfigPath: normalized, KeepAwake: &protocol.KeepAwakeStatus{Mode: "display", Active: true, Supported: true}}); err != nil {
 		t.Fatal(err)
 	}
 	status, err := Status(config, "new")
@@ -200,6 +202,9 @@ func TestStatusKeepsStateForLiveUnconfirmedPID(t *testing.T) {
 	}
 	if status.Running {
 		t.Fatalf("unconfirmed process should not be reported as Luna: %#v", status)
+	}
+	if status.KeepAwake == nil || status.KeepAwake.Active || status.KeepAwake.Reason == "" {
+		t.Fatalf("unconfirmed process should not claim an active power assertion: %#v", status.KeepAwake)
 	}
 	if status.Version != "old" {
 		t.Fatalf("live state version was discarded: %#v", status)

@@ -32,14 +32,16 @@ const (
 )
 
 type Luna struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	PublicKey string    `json:"public_key,omitempty"`
-	Version   string    `json:"version,omitempty"`
-	OS        string    `json:"os,omitempty"`
-	Arch      string    `json:"arch,omitempty"`
-	Revoked   bool      `json:"revoked"`
-	LastSeen  time.Time `json:"last_seen,omitempty"`
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	PublicKey         string    `json:"public_key,omitempty"`
+	Version           string    `json:"version,omitempty"`
+	OS                string    `json:"os,omitempty"`
+	Arch              string    `json:"arch,omitempty"`
+	Revoked           bool      `json:"revoked"`
+	LastSeen          time.Time `json:"last_seen,omitempty"`
+	KeepAwakeMode     string    `json:"keep_awake_mode"`
+	KeepAwakeRevision int64     `json:"keep_awake_revision"`
 }
 
 type Project struct {
@@ -154,7 +156,9 @@ CREATE TABLE IF NOT EXISTS lunas (
   os TEXT NOT NULL DEFAULT '',
   arch TEXT NOT NULL DEFAULT '',
   revoked INTEGER NOT NULL DEFAULT 0,
-  last_seen TEXT NOT NULL DEFAULT ''
+  last_seen TEXT NOT NULL DEFAULT '',
+  keep_awake_mode TEXT NOT NULL DEFAULT 'display',
+  keep_awake_revision INTEGER NOT NULL DEFAULT 1
 );
 CREATE UNIQUE INDEX IF NOT EXISTS lunas_name_unique ON lunas (lower(name));
 CREATE TABLE IF NOT EXISTS luna_enrollment_tokens (
@@ -283,7 +287,10 @@ CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DES
 	if err := s.migrateMCPTokens(); err != nil {
 		return err
 	}
-	return s.migrateComputerPermission()
+	if err := s.migrateComputerPermission(); err != nil {
+		return err
+	}
+	return s.migrateLunaKeepAwake()
 }
 
 func (s *Store) migrateAuditEvents() error {
@@ -573,7 +580,7 @@ func (s *Store) CreateLuna(name string) (*Enrollment, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create enrollment token: %w", err)
 	}
-	return &Enrollment{Luna: Luna{ID: id, Name: name}, Token: token}, nil
+	return &Enrollment{Luna: Luna{ID: id, Name: name, KeepAwakeMode: "display", KeepAwakeRevision: 1}, Token: token}, nil
 }
 
 // RotateLunaToken invalidates the Luna's current device credential and creates
@@ -657,7 +664,7 @@ func (s *Store) GetLuna(id string) (*Luna, error) {
 	var l Luna
 	var revoked int
 	var seen string
-	err := s.db.QueryRow(`SELECT id,name,public_key,version,os,arch,revoked,last_seen FROM lunas WHERE id=?`, id).Scan(&l.ID, &l.Name, &l.PublicKey, &l.Version, &l.OS, &l.Arch, &revoked, &seen)
+	err := s.db.QueryRow(`SELECT id,name,public_key,version,os,arch,revoked,last_seen,keep_awake_mode,keep_awake_revision FROM lunas WHERE id=?`, id).Scan(&l.ID, &l.Name, &l.PublicKey, &l.Version, &l.OS, &l.Arch, &revoked, &seen, &l.KeepAwakeMode, &l.KeepAwakeRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -669,7 +676,7 @@ func (s *Store) GetLuna(id string) (*Luna, error) {
 }
 
 func (s *Store) ListLunas() ([]Luna, error) {
-	rows, err := s.db.Query(`SELECT id,name,public_key,version,os,arch,revoked,last_seen FROM lunas ORDER BY lower(name)`)
+	rows, err := s.db.Query(`SELECT id,name,public_key,version,os,arch,revoked,last_seen,keep_awake_mode,keep_awake_revision FROM lunas ORDER BY lower(name)`)
 	if err != nil {
 		return nil, err
 	}
@@ -679,7 +686,7 @@ func (s *Store) ListLunas() ([]Luna, error) {
 		var l Luna
 		var revoked int
 		var seen string
-		if err := rows.Scan(&l.ID, &l.Name, &l.PublicKey, &l.Version, &l.OS, &l.Arch, &revoked, &seen); err != nil {
+		if err := rows.Scan(&l.ID, &l.Name, &l.PublicKey, &l.Version, &l.OS, &l.Arch, &revoked, &seen, &l.KeepAwakeMode, &l.KeepAwakeRevision); err != nil {
 			return nil, err
 		}
 		l.Revoked = revoked != 0

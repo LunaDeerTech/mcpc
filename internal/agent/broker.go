@@ -24,6 +24,7 @@ var (
 	ErrOffline      = errors.New("luna is offline")
 	ErrUnknown      = errors.New("request outcome is unknown")
 	ErrUnauthorized = errors.New("luna authentication failed")
+	ErrUnsupported  = errors.New("luna does not support keep-awake settings")
 )
 
 type Broker struct {
@@ -47,14 +48,16 @@ type challenge struct {
 }
 
 type Connection struct {
-	lunaID        string
-	conn          *websocket.Conn
-	hello         protocol.Hello
-	mu            sync.Mutex
-	pending       map[string]chan protocol.Envelope
-	done          chan struct{}
-	closeOnce     sync.Once
-	lastHeartbeat time.Time
+	lunaID          string
+	conn            *websocket.Conn
+	hello           protocol.Hello
+	mu              sync.Mutex
+	pending         map[string]chan protocol.Envelope
+	done            chan struct{}
+	closeOnce       sync.Once
+	lastHeartbeat   time.Time
+	keepAwakeSend   chan struct{}
+	keepAwakePolicy *protocol.KeepAwakeSettings
 }
 
 func NewBroker(s *store.Store) *Broker {
@@ -82,6 +85,168 @@ func (b *Broker) HasCapability(lunaID, capability string) bool {
 		}
 	}
 	return false
+}
+
+// SyncKeepAwake sends the latest persisted device policy independently of MCP
+// projects and mounts. The authenticated administrator endpoint owns access
+// control; delivery still checks the current device connection and credentials.
+func (b *Broker) SyncKeepAwake(ctx context.Context, lunaID string) error {
+	b.mu.RLock()
+	c := b.conns[lunaID]
+	b.mu.RUnlock()
+	if c == nil {
+		return ErrOffline
+	}
+	return b.syncKeepAwake(ctx, c, false)
+}
+
+func (b *Broker) syncKeepAwake(ctx context.Context, c *Connection, pendingOnly bool) error {
+	// Serialize the policy lookup as well as the write: a delayed call must
+	// not overwrite a newer policy that another caller already delivered.
+	c.mu.Lock()
+	if c.keepAwakeSend == nil {
+		c.keepAwakeSend = make(chan struct{}, 1)
+	}
+	gate := c.keepAwakeSend
+	c.mu.Unlock()
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return ErrOffline
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-c.done:
+		return ErrOffline
+	default:
+	}
+	b.mu.RLock()
+	current := b.conns[c.lunaID] == c
+	b.mu.RUnlock()
+	if !current {
+		return ErrOffline
+	}
+	c.mu.Lock()
+	capable := supportsKeepAwake(c.hello)
+	reported := c.hello.KeepAwake
+	c.mu.Unlock()
+	if !capable {
+		return ErrUnsupported
+	}
+	luna, err := b.store.GetLuna(c.lunaID)
+	if err != nil {
+		return err
+	}
+	if luna.Revoked || luna.PublicKey == "" {
+		return ErrUnauthorized
+	}
+	settings := protocol.KeepAwakeSettings{Mode: luna.KeepAwakeMode, Revision: luna.KeepAwakeRevision}
+	if !validKeepAwakeMode(settings.Mode) || settings.Revision < 1 {
+		return errors.New("invalid persisted keep-awake policy")
+	}
+	if pendingOnly && reported != nil && reported.Mode == settings.Mode && reported.Revision == settings.Revision {
+		return nil
+	}
+	// A connection can have been replaced while the store lookup ran. The
+	// replacement receives its own fresh policy after its authenticated hello.
+	b.mu.RLock()
+	current = b.conns[c.lunaID] == c
+	b.mu.RUnlock()
+	if !current {
+		return ErrOffline
+	}
+	payload, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	// Install the authoritative target before writing: Luna may acknowledge
+	// it as soon as the frame arrives, even before Write returns. Keep this
+	// target on a failed write too, since delivery may already have happened.
+	c.mu.Lock()
+	c.keepAwakePolicy = &settings
+	c.mu.Unlock()
+	if err := c.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeKeepAwakeSettings, Payload: payload}); err != nil {
+		return fmt.Errorf("send keep-awake policy: %w", err)
+	}
+	return nil
+}
+
+func (b *Broker) syncKeepAwakeAsync(c *Connection, pendingOnly bool) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// Unacknowledged settings are retried on the next heartbeat. The
+		// persisted policy remains authoritative even when a write fails.
+		_ = b.syncKeepAwake(ctx, c, pendingOnly)
+	}()
+}
+
+func supportsKeepAwake(hello protocol.Hello) bool {
+	for _, capability := range hello.Capabilities {
+		if capability == "keep_awake" {
+			return true
+		}
+	}
+	return false
+}
+
+func validKeepAwakeMode(mode string) bool {
+	return mode == "off" || mode == "system" || mode == "display"
+}
+
+func validKeepAwakeStatus(status *protocol.KeepAwakeStatus) bool {
+	return status != nil && validKeepAwakeMode(status.Mode) && status.Revision >= 0
+}
+
+func (b *Broker) updateKeepAwakeStatus(c *Connection, status protocol.KeepAwakeStatus) {
+	if !validKeepAwakeStatus(&status) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conns[c.lunaID] != c {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !supportsKeepAwake(c.hello) {
+		return
+	}
+	if policy := c.keepAwakePolicy; policy != nil {
+		// A restored Terra database can legitimately have a lower revision
+		// than Luna's cached Hello. The newly sent policy is authoritative.
+		// Delayed reports for another policy must not replace its status.
+		if status.Mode != policy.Mode || status.Revision != policy.Revision {
+			return
+		}
+	} else if c.hello.KeepAwake != nil && status.Revision < c.hello.KeepAwake.Revision {
+		return
+	}
+	c.hello.KeepAwake = &status
+	hello := b.status[c.lunaID]
+	hello.KeepAwake = &status
+	b.status[c.lunaID] = hello
+}
+
+func (b *Broker) updateProcesses(c *Connection, processes []protocol.ProcessInfo) {
+	// Keep both hello copies consistent under the same locks, and ignore
+	// buffered snapshots from a connection that has since been replaced.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conns[c.lunaID] != c {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hello.Processes = processes
+	hello := b.status[c.lunaID]
+	hello.Processes = processes
+	b.status[c.lunaID] = hello
 }
 
 func (b *Broker) OpenTunnelStream(ctx context.Context, lunaID string, req protocol.TunnelOpen) (net.Conn, error) {
@@ -262,6 +427,7 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 	b.mu.Unlock()
 	go b.readLoop(conn)
 	go b.heartbeatMonitor(conn)
+	b.syncKeepAwakeAsync(conn, false)
 	return nil
 }
 
@@ -299,6 +465,9 @@ func (c *Connection) expectHello(ctx context.Context, lunaID string) error {
 	if err := json.Unmarshal(env.Payload, &hello); err != nil || hello.LunaID != lunaID {
 		return errors.New("hello luna mismatch")
 	}
+	if !supportsKeepAwake(hello) || !validKeepAwakeStatus(hello.KeepAwake) {
+		hello.KeepAwake = nil
+	}
 	c.hello = hello
 	return nil
 }
@@ -331,6 +500,12 @@ func (b *Broker) readLoop(c *Connection) {
 			ackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = c.send(ackCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeatAck})
 			cancel()
+			b.syncKeepAwakeAsync(c, true)
+		case protocol.TypeKeepAwakeStatus:
+			var status protocol.KeepAwakeStatus
+			if json.Unmarshal(env.Payload, &status) == nil {
+				b.updateKeepAwakeStatus(c, status)
+			}
 		case protocol.TypeResponse:
 			c.mu.Lock()
 			ch := c.pending[env.RequestID]
@@ -345,12 +520,7 @@ func (b *Broker) readLoop(c *Connection) {
 		case protocol.TypeProcessSnapshot:
 			var processes []protocol.ProcessInfo
 			if json.Unmarshal(env.Payload, &processes) == nil {
-				c.mu.Lock()
-				c.hello.Processes = processes
-				c.mu.Unlock()
-				b.mu.Lock()
-				b.status[c.lunaID] = c.hello
-				b.mu.Unlock()
+				b.updateProcesses(c, processes)
 			}
 		}
 	}
@@ -452,6 +622,10 @@ func (b *Broker) Status(lunaID string) (protocol.Hello, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	h, ok := b.status[lunaID]
+	if h.KeepAwake != nil {
+		status := *h.KeepAwake
+		h.KeepAwake = &status
+	}
 	return h, ok
 }
 

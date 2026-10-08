@@ -18,7 +18,7 @@ import (
 	"github.com/LunaDeerTech/mcpc/internal/terra"
 )
 
-var version = "0.5.1"
+var version = "0.5.2"
 
 // webdist is produced by `make web` and embedded so the production Terra
 // process remains a single self-contained binary. A tiny checked-in index

@@ -8,15 +8,17 @@ import (
 const Version = 1
 
 const (
-	TypeHello           = "hello"
-	TypeHeartbeat       = "heartbeat"
-	TypeHeartbeatAck    = "heartbeat_ack"
-	TypeRequest         = "request"
-	TypeChunk           = "chunk"
-	TypeResponse        = "response"
-	TypeCancel          = "cancel"
-	TypeProcessSnapshot = "process_snapshot"
-	TypeTunnelOpen      = "tunnel_open"
+	TypeHello             = "hello"
+	TypeHeartbeat         = "heartbeat"
+	TypeHeartbeatAck      = "heartbeat_ack"
+	TypeRequest           = "request"
+	TypeChunk             = "chunk"
+	TypeResponse          = "response"
+	TypeCancel            = "cancel"
+	TypeProcessSnapshot   = "process_snapshot"
+	TypeTunnelOpen        = "tunnel_open"
+	TypeKeepAwakeSettings = "keep_awake_settings"
+	TypeKeepAwakeStatus   = "keep_awake_status"
 )
 
 type Envelope struct {
@@ -29,14 +31,32 @@ type Envelope struct {
 }
 
 type Hello struct {
-	LunaID       string        `json:"luna_id"`
-	Name         string        `json:"name"`
-	Version      string        `json:"version"`
-	OS           string        `json:"os"`
-	Arch         string        `json:"arch"`
-	Capabilities []string      `json:"capabilities,omitempty"`
-	Mounts       []Mount       `json:"mounts,omitempty"`
-	Processes    []ProcessInfo `json:"processes,omitempty"`
+	LunaID       string           `json:"luna_id"`
+	Name         string           `json:"name"`
+	Version      string           `json:"version"`
+	OS           string           `json:"os"`
+	Arch         string           `json:"arch"`
+	Capabilities []string         `json:"capabilities,omitempty"`
+	Mounts       []Mount          `json:"mounts,omitempty"`
+	Processes    []ProcessInfo    `json:"processes,omitempty"`
+	KeepAwake    *KeepAwakeStatus `json:"keep_awake,omitempty"`
+}
+
+// KeepAwakeSettings is Terra's persisted device policy. It is sent on the
+// authenticated control channel independently of project or mount permissions.
+type KeepAwakeSettings struct {
+	Mode     string `json:"mode"`
+	Revision int64  `json:"revision"`
+}
+
+// KeepAwakeStatus reports the last applied policy and the current native
+// assertion. A saved policy alone does not mean the device has applied it.
+type KeepAwakeStatus struct {
+	Mode      string `json:"mode"`
+	Revision  int64  `json:"revision"`
+	Active    bool   `json:"active"`
+	Supported bool   `json:"supported"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 type Mount struct {

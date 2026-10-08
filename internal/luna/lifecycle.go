@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
 )
 
 var ErrAlreadyRunning = errors.New("a Luna instance is already running for this configuration")
@@ -20,10 +22,11 @@ const lifecycleStartupTimeout = 10 * time.Second
 // Luna process owns its configuration lock. It deliberately contains no
 // credentials.
 type InstanceState struct {
-	PID        int       `json:"pid"`
-	Version    string    `json:"version"`
-	ConfigPath string    `json:"config_path"`
-	StartedAt  time.Time `json:"started_at"`
+	PID        int                       `json:"pid"`
+	Version    string                    `json:"version"`
+	ConfigPath string                    `json:"config_path"`
+	StartedAt  time.Time                 `json:"started_at"`
+	KeepAwake  *protocol.KeepAwakeStatus `json:"keep_awake,omitempty"`
 }
 
 type InstanceStatus struct {
@@ -121,6 +124,21 @@ func writeInstanceState(path string, state InstanceState) error {
 	return nil
 }
 
+func (i *instance) setKeepAwake(status protocol.KeepAwakeStatus) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.closed {
+		return errors.New("Luna instance is closed")
+	}
+	next := i.state
+	next.KeepAwake = &status
+	if err := writeInstanceState(i.statePath, next); err != nil {
+		return err
+	}
+	i.state = next
+	return nil
+}
+
 func (i *instance) Close() error {
 	if i == nil {
 		return nil
@@ -185,6 +203,12 @@ func Status(configPath, currentVersion string) (InstanceStatus, error) {
 		// process on the next status check. A live but unconfirmed PID is not
 		// reported as running, so callers can retry without trusting an unrelated
 		// process.
+		if status.KeepAwake != nil {
+			power := *status.KeepAwake
+			power.Active = false
+			power.Reason = "Luna process identity could not be confirmed"
+			status.KeepAwake = &power
+		}
 		return status, nil
 	}
 	// A process can disappear without running its cleanup path. Do not leave a

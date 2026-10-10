@@ -419,15 +419,19 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 		_ = c.Close(websocket.StatusCode(1011), "failed to persist Luna runtime metadata")
 		return err
 	}
-	if old := b.conns[lunaID]; old != nil {
-		old.close(websocket.StatusPolicyViolation, "replaced by newer connection")
-	}
+	old := b.conns[lunaID]
 	b.conns[lunaID] = conn
 	b.status[lunaID] = conn.hello
 	b.mu.Unlock()
 	go b.readLoop(conn)
 	go b.heartbeatMonitor(conn)
 	b.syncKeepAwakeAsync(conn, false)
+	// A peer that no longer reads can delay the WebSocket close handshake.
+	// Publish and start the replacement first, then close without holding the
+	// broker lock so the old connection cannot stall unrelated devices.
+	if old != nil {
+		old.close(websocket.StatusPolicyViolation, "replaced by newer connection")
+	}
 	return nil
 }
 
@@ -550,7 +554,7 @@ func (c *Connection) close(status websocket.StatusCode, reason string) {
 }
 
 func (b *Broker) Dispatch(ctx context.Context, lunaID, operation string, request protocol.Request) (protocol.Response, error) {
-	if luna, err := b.store.GetLuna(lunaID); err != nil || luna.Revoked || luna.PublicKey == "" {
+	if luna, err := b.store.GetLunaContext(ctx, lunaID); err != nil || luna.Revoked || luna.PublicKey == "" {
 		return protocol.Response{}, ErrOffline
 	}
 	b.mu.RLock()

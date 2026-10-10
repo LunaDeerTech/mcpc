@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
@@ -48,13 +49,17 @@ func randomTunnelSecret() (string, error) {
 }
 
 func (s *Store) CreateTunnel(projectID, mountID, lunaID, processID string, targetPort int, expiresAt time.Time) (*Tunnel, error) {
+	return s.CreateTunnelContext(context.Background(), projectID, mountID, lunaID, processID, targetPort, expiresAt)
+}
+
+func (s *Store) CreateTunnelContext(ctx context.Context, projectID, mountID, lunaID, processID string, targetPort int, expiresAt time.Time) (*Tunnel, error) {
 	secret, err := randomTunnelSecret()
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
 	t := &Tunnel{ID: "tun_" + uuid.NewString(), Secret: secret, ProjectID: projectID, MountID: mountID, LunaID: lunaID, ProcessID: processID, TargetPort: targetPort, CreatedAt: now, ExpiresAt: expiresAt.UTC()}
-	_, err = s.db.Exec(`INSERT INTO tunnels(id,secret_hash,secret,project_id,mount_id,luna_id,process_id,target_port,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, t.ID, HashSecret(secret), secret, projectID, mountID, lunaID, processID, targetPort, t.CreatedAt.Format(time.RFC3339Nano), t.ExpiresAt.Format(time.RFC3339Nano))
+	_, err = s.db.ExecContext(ctx, `INSERT INTO tunnels(id,secret_hash,secret,project_id,mount_id,luna_id,process_id,target_port,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, t.ID, HashSecret(secret), secret, projectID, mountID, lunaID, processID, targetPort, t.CreatedAt.Format(time.RFC3339Nano), t.ExpiresAt.Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +88,11 @@ func scanTunnel(scanner interface{ Scan(...any) error }) (*Tunnel, error) {
 const tunnelSelect = `SELECT id,secret,project_id,mount_id,luna_id,process_id,target_port,created_at,expires_at,closed_at,last_accessed_at,request_count FROM tunnels`
 
 func (s *Store) GetTunnel(id string) (*Tunnel, error) {
-	return scanTunnel(s.db.QueryRow(tunnelSelect+` WHERE id=?`, id))
+	return s.GetTunnelContext(context.Background(), id)
+}
+
+func (s *Store) GetTunnelContext(ctx context.Context, id string) (*Tunnel, error) {
+	return scanTunnel(s.db.QueryRowContext(ctx, tunnelSelect+` WHERE id=?`, id))
 }
 
 func (s *Store) GetTunnelBySecret(secret string) (*Tunnel, error) {
@@ -94,7 +103,11 @@ func (s *Store) GetTunnelBySecret(secret string) (*Tunnel, error) {
 }
 
 func (s *Store) ListTunnels(projectID string) ([]Tunnel, error) {
-	rows, err := s.db.Query(tunnelSelect+` WHERE project_id=? ORDER BY created_at DESC`, projectID)
+	return s.ListTunnelsContext(context.Background(), projectID)
+}
+
+func (s *Store) ListTunnelsContext(ctx context.Context, projectID string) ([]Tunnel, error) {
+	rows, err := s.db.QueryContext(ctx, tunnelSelect+` WHERE project_id=? ORDER BY created_at DESC`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -166,13 +179,17 @@ func (s *Store) ListTunnelsPage(projectID string, page int) (TunnelPage, error) 
 }
 
 func (s *Store) CloseTunnel(id string) error {
+	return s.CloseTunnelContext(context.Background(), id)
+}
+
+func (s *Store) CloseTunnelContext(ctx context.Context, id string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.Exec(`UPDATE tunnels SET closed_at=? WHERE id=? AND closed_at=''`, now, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE tunnels SET closed_at=? WHERE id=? AND closed_at=''`, now, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := s.GetTunnel(id); err != nil {
+		if _, err := s.GetTunnelContext(ctx, id); err != nil {
 			return err
 		}
 	}
@@ -201,7 +218,11 @@ func (s *Store) DeleteTunnel(id string) error {
 }
 
 func (s *Store) CloseTunnelsForProcess(projectID, mountID, processID string) error {
-	_, err := s.db.Exec(`UPDATE tunnels SET closed_at=? WHERE project_id=? AND mount_id=? AND process_id=? AND closed_at=''`, time.Now().UTC().Format(time.RFC3339Nano), projectID, mountID, processID)
+	return s.CloseTunnelsForProcessContext(context.Background(), projectID, mountID, processID)
+}
+
+func (s *Store) CloseTunnelsForProcessContext(ctx context.Context, projectID, mountID, processID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tunnels SET closed_at=? WHERE project_id=? AND mount_id=? AND process_id=? AND closed_at=''`, time.Now().UTC().Format(time.RFC3339Nano), projectID, mountID, processID)
 	return err
 }
 

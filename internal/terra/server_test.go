@@ -607,7 +607,7 @@ func TestReadyzVersionAndOAuthAudit(t *testing.T) {
 	if token.Code != http.StatusBadRequest || token.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("OAuth error response: %d %s cache=%q", token.Code, token.Body.String(), token.Header().Get("Cache-Control"))
 	}
-	if err := server.flushOAuthAudit(context.Background()); err != nil {
+	if err := server.flushAudit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -665,7 +665,7 @@ func TestOAuthAuditQueueDoesNotDelayResponseOnSQLiteLock(t *testing.T) {
 	if err := lockTx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if err := server.flushOAuthAudit(context.Background()); err != nil {
+	if err := server.flushAudit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	page, err := server.store.ListAuditEvents(store.AuditQuery{Category: "oauth", Page: 1, PageSize: 10})
@@ -1037,6 +1037,10 @@ func TestMCPAuditMiddlewareRecordsProtocolCategories(t *testing.T) {
 	}
 	_, _ = clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "missing_tool", Arguments: map[string]any{}})
 	if _, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: "mcpc://mount/test-mount/file.txt"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := server.flushAudit(ctx); err != nil {
 		t.Fatal(err)
 	}
 

@@ -1584,6 +1584,10 @@ func (a *Service) RevokeResourceTokensContext(ctx context.Context, resource stri
 	return tx.Commit()
 }
 
+// ErrBearerDatabaseUnavailable distinguishes a transient database failure from
+// invalid credentials so callers do not prompt clients to discard valid tokens.
+var ErrBearerDatabaseUnavailable = errors.New("bearer authentication database unavailable")
+
 func (a *Service) AuthenticateBearer(r *http.Request, resource string, required string) (*Claims, error) {
 	return a.AuthenticateBearerContext(r.Context(), r, resource, required)
 }
@@ -1608,10 +1612,13 @@ func (a *Service) AuthenticateBearerContext(ctx context.Context, r *http.Request
 		return claimsForBearer(clientID, storedResource, scope, expires, required)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, errors.New("invalid bearer token")
+		return nil, fmt.Errorf("%w: %w", ErrBearerDatabaseUnavailable, err)
 	}
 
 	projectToken, err := a.Store.FindMCPTokenByHash(ctx, tokenHash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %w", ErrBearerDatabaseUnavailable, err)
+	}
 	if err != nil || projectToken == nil || a.ProjectResource(projectToken.ProjectID) != resource {
 		return nil, errors.New("invalid bearer token")
 	}

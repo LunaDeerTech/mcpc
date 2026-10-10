@@ -54,20 +54,24 @@ type Config struct {
 }
 
 type Server struct {
-	cfg               Config
-	store             *store.Store
-	auth              *auth.Service
-	broker            *agent.Broker
-	router            http.Handler
-	mcp               *mcp.StreamableHTTPHandler
-	close             sync.Once
-	agentRateMu       sync.Mutex
-	agentRate         map[string]agentRateEntry
-	oauthAuditQueue   chan oauthAuditEnvelope
-	oauthAuditCancel  context.CancelFunc
-	oauthAuditDone    chan struct{}
-	oauthAuditPending atomic.Int64
-	oauthAuditDropped atomic.Uint64
+	cfg          Config
+	store        *store.Store
+	auth         *auth.Service
+	broker       *agent.Broker
+	router       http.Handler
+	mcp          *mcp.StreamableHTTPHandler
+	mcpSchemas   *mcp.SchemaCache
+	close        sync.Once
+	agentRateMu  sync.Mutex
+	agentRate    map[string]agentRateEntry
+	auditQueue   chan auditEnvelope
+	auditCancel  context.CancelFunc
+	auditDone    chan struct{}
+	auditPending atomic.Int64
+	auditDropped atomic.Uint64
+	auditFailed  atomic.Uint64
+	auditMu      sync.RWMutex
+	auditClosed  bool
 }
 
 type agentRateEntry struct {
@@ -107,7 +111,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	t := &Server{cfg: cfg, store: s, auth: a, broker: agent.NewBroker(s), agentRate: make(map[string]agentRateEntry)}
-	t.startOAuthAuditWorkers()
+	// Stateless MCP servers re-register the same tool types on every request.
+	// Share the SDK's concurrency-safe cache so schema reflection/resolution is
+	// done once per type rather than for every concurrent request.
+	t.mcpSchemas = mcp.NewSchemaCache()
+	t.startAuditWorkers()
 	t.mcp = mcp.NewStreamableHTTPHandler(t.newMCPServer, &mcp.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -120,16 +128,20 @@ func (s *Server) Close() error {
 	var err error
 	s.close.Do(func() {
 		s.broker.Close()
-		if s.oauthAuditQueue != nil {
-			close(s.oauthAuditQueue)
+		if s.auditQueue != nil {
+			s.auditMu.Lock()
+			s.auditClosed = true
+			close(s.auditQueue)
+			s.auditMu.Unlock()
+			defer s.auditCancel()
 			timer := time.NewTimer(2 * time.Second)
 			select {
-			case <-s.oauthAuditDone:
+			case <-s.auditDone:
 				timer.Stop()
 			case <-timer.C:
-				s.oauthAuditCancel()
-				if s.oauthAuditPending.Load() > 0 {
-					log.Printf("oauth audit worker did not drain within 2s pending=%d", s.oauthAuditPending.Load())
+				s.auditCancel()
+				if s.auditPending.Load() > 0 {
+					log.Printf("audit worker did not drain within 2s pending=%d", s.auditPending.Load())
 				}
 			}
 		}
@@ -146,39 +158,65 @@ func (s *Server) Backup(path string) error {
 	return s.store.Backup(path)
 }
 
-type oauthAuditEnvelope struct {
+type auditEnvelope struct {
 	record     store.AuditRecord
 	enqueuedAt time.Time
 }
 
-func (s *Server) startOAuthAuditWorkers() {
-	s.oauthAuditQueue = make(chan oauthAuditEnvelope, 256)
-	s.oauthAuditDone = make(chan struct{})
+const (
+	auditQueueCapacity = 1024
+	auditBatchSize     = 128
+)
+
+func (s *Server) startAuditWorkers() {
+	s.auditQueue = make(chan auditEnvelope, auditQueueCapacity)
+	s.auditDone = make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	s.oauthAuditCancel = cancel
+	s.auditCancel = cancel
 	go func() {
-		defer close(s.oauthAuditDone)
+		defer close(s.auditDone)
 		ticker := time.NewTicker(store.AuditPruneInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case envelope, ok := <-s.oauthAuditQueue:
+			case envelope, ok := <-s.auditQueue:
 				if !ok {
 					return
 				}
 				if ctx.Err() != nil {
-					s.oauthAuditPending.Add(-1)
+					s.auditPending.Add(-1)
 					continue
 				}
-				envelope.record.AuditQueueDelayMS = time.Since(envelope.enqueuedAt).Milliseconds()
+				// Acquire the sole SQLite connection once for a bounded batch.
+				// One acquisition per event lets concurrent business queries
+				// starve this worker and overflow the queue under moderate load.
+				batch := []auditEnvelope{envelope}
+			collect:
+				for len(batch) < auditBatchSize {
+					select {
+					case next, ok := <-s.auditQueue:
+						if !ok {
+							break collect
+						}
+						batch = append(batch, next)
+					default:
+						break collect
+					}
+				}
+				records := make([]store.AuditRecord, len(batch))
+				for i, item := range batch {
+					item.record.AuditQueueDelayMS = time.Since(item.enqueuedAt).Milliseconds()
+					records[i] = item.record
+				}
 				persistCtx, persistCancel := context.WithTimeout(ctx, 2*time.Second)
 				persistStarted := time.Now()
-				err := s.store.RecordOAuthEventContext(persistCtx, envelope.record)
+				err := s.store.RecordAuditEventsContext(persistCtx, records)
 				persistCancel()
-				s.oauthAuditPending.Add(-1)
 				if err != nil {
-					log.Printf("oauth audit persistence failed request_id=%s endpoint=%s queue_delay_ms=%d persist_ms=%d error=%v", requestIDOrDash(envelope.record.RequestID), safeAuditValue(envelope.record.Endpoint), envelope.record.AuditQueueDelayMS, time.Since(persistStarted).Milliseconds(), err)
+					failed := s.auditFailed.Add(uint64(len(batch)))
+					log.Printf("audit persistence failed request_id=%s endpoint=%s events=%d failed_total=%d queue_delay_ms=%d persist_ms=%d error=%v", requestIDOrDash(envelope.record.RequestID), safeAuditValue(envelope.record.Endpoint), len(batch), failed, records[0].AuditQueueDelayMS, time.Since(persistStarted).Milliseconds(), err)
 				}
+				s.auditPending.Add(-int64(len(batch)))
 			case <-ticker.C:
 				pruneCtx, pruneCancel := context.WithTimeout(ctx, 2*time.Second)
 				if err := s.store.PruneAuditEventsContext(pruneCtx, time.Now().UTC().Add(-store.AuditRetention)); err != nil {
@@ -192,23 +230,28 @@ func (s *Server) startOAuthAuditWorkers() {
 	}()
 }
 
-func (s *Server) enqueueOAuthAudit(record store.AuditRecord) {
-	envelope := oauthAuditEnvelope{record: record, enqueuedAt: time.Now()}
-	s.oauthAuditPending.Add(1)
+func (s *Server) enqueueAudit(record store.AuditRecord) {
+	s.auditMu.RLock()
+	defer s.auditMu.RUnlock()
+	if s.auditClosed {
+		return
+	}
+	envelope := auditEnvelope{record: record, enqueuedAt: time.Now()}
+	s.auditPending.Add(1)
 	select {
-	case s.oauthAuditQueue <- envelope:
+	case s.auditQueue <- envelope:
 	default:
-		s.oauthAuditPending.Add(-1)
-		dropped := s.oauthAuditDropped.Add(1)
-		log.Printf("oauth audit queue full; dropping event request_id=%s endpoint=%s dropped=%d", requestIDOrDash(record.RequestID), safeAuditValue(record.Endpoint), dropped)
+		s.auditPending.Add(-1)
+		dropped := s.auditDropped.Add(1)
+		log.Printf("audit queue full; dropping event request_id=%s endpoint=%s dropped=%d", requestIDOrDash(record.RequestID), safeAuditValue(record.Endpoint), dropped)
 	}
 }
 
-func (s *Server) flushOAuthAudit(ctx context.Context) error {
+func (s *Server) flushAudit(ctx context.Context) error {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if s.oauthAuditPending.Load() == 0 {
+		if s.auditPending.Load() == 0 {
 			return nil
 		}
 		select {
@@ -242,6 +285,7 @@ func (s *Server) routes() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
+	r.Use(s.mcpDiagnosticsMiddleware)
 	r.Use(middleware.Recoverer)
 	// Keep the timeout and audit wrappers outside CORS so even handled
 	// preflight requests are bounded and visible in the OAuth diagnostics.
@@ -542,7 +586,13 @@ func (s *Server) serveFrontend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DB().PingContext(r.Context()); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	// Ping only checks connection acquisition in the SQLite driver. Exercise
+	// a real table read so readiness also detects a locked/unreadable database.
+	var hasProjects int
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects)`).Scan(&hasProjects); err != nil {
+		log.Printf("readiness failed error=%v", err)
 		auth.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "version": s.cfg.Version})
 		return
 	}
@@ -643,7 +693,7 @@ func (s *Server) oauthAuditMiddleware(next http.Handler) http.Handler {
 			DiagnosticCode: safeAuditValue(diagnostic.Code),
 		}
 		log.Printf("oauth request_id=%s endpoint=%s method=%s grant_type=%s client_id_hash=%s status=%d outcome=%s code=%s diagnostic_code=%s handler_ms=%d input_bytes=%d output_bytes=%d", requestIDOrDash(requestID), safeAuditValue(r.URL.Path), r.Method, safeAuditValue(grantType), clientIDHashOrDash(clientIDHash), status, outcome, safeAuditValue(code), safeAuditValue(diagnostic.Code), duration.Milliseconds(), bodyCounter.bytes, recorder.outputBytes)
-		s.enqueueOAuthAudit(record)
+		s.enqueueAudit(record)
 	})
 }
 
@@ -753,18 +803,25 @@ func (s *Server) allowAgentRate(r *http.Request, prefix string, max int, window 
 
 func (s *Server) mcpAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dbCtx, cancel := context.WithTimeout(r.Context(), mcpAuthDatabaseTimeout)
+		defer cancel()
 		projectID := chi.URLParam(r, "project_id")
-		if _, err := s.store.GetProjectContext(r.Context(), projectID); err != nil {
+		if _, err := s.store.GetProjectContext(dbCtx, projectID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				http.NotFound(w, r)
 			} else {
-				auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+				mcpDatabaseUnavailable(w, r, "project", err)
 			}
 			return
 		}
 		resource := s.auth.ProjectResource(projectID)
-		claims, err := s.auth.AuthenticateBearerContext(r.Context(), r, resource, "")
+		claims, err := s.auth.AuthenticateBearerContext(dbCtx, r, resource, "")
+		cancel()
 		if err != nil {
+			if errors.Is(err, auth.ErrBearerDatabaseUnavailable) {
+				mcpDatabaseUnavailable(w, r, "bearer", err)
+				return
+			}
 			metadata := s.cfg.PublicURL + "/.well-known/oauth-protected-resource/mcp/" + url.PathEscape(projectID)
 			challenge := `Bearer resource_metadata="` + metadata + `"`
 			if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
@@ -783,7 +840,7 @@ func (s *Server) mcpAuth(next http.Handler) http.Handler {
 func (s *Server) newMCPServer(r *http.Request) *mcp.Server {
 	projectID := chi.URLParam(r, "project_id")
 	claims, _ := r.Context().Value(claimsContextKey{}).(*auth.Claims)
-	server := mcp.NewServer(&mcp.Implementation{Name: "mcpc-terra", Version: s.cfg.Version}, &mcp.ServerOptions{SchemaCache: mcp.NewSchemaCache()})
+	server := mcp.NewServer(&mcp.Implementation{Name: "mcpc-terra", Version: s.cfg.Version}, &mcp.ServerOptions{SchemaCache: s.mcpSchemas})
 	addProjectTools(s, server, projectID, claims)
 	server.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: "mcpc://mount/{mount_id}/{relative_path}",
@@ -791,7 +848,7 @@ func (s *Server) newMCPServer(r *http.Request) *mcp.Server {
 		Title:       "Mounted file",
 		Description: "Read a file from an authorized MCPC mount.",
 	}, s.resourceReadHandler(projectID, claims))
-	server.AddReceivingMiddleware(s.auditMCPMiddleware(projectID))
+	server.AddReceivingMiddleware(mcpHTTPRequestContext(r.Context()), s.auditMCPMiddleware(projectID))
 	return server
 }
 
@@ -912,7 +969,11 @@ func (s *Server) auditMCPMiddleware(projectID string) mcp.Middleware {
 				outcome = "error"
 				code = "TOOL_ERROR"
 			}
-			_ = s.store.RecordMCPEventContext(ctx, store.AuditRecord{
+			if outcome == "error" || time.Since(started) >= 5*time.Second {
+				log.Printf("mcp method request_id=%q method=%q outcome=%s code=%q duration_ms=%d", requestIDOrDash(safeAuditValue(middleware.GetReqID(ctx))), safeAuditValue(method), outcome, code, time.Since(started).Milliseconds())
+			}
+			s.enqueueAudit(store.AuditRecord{
+				RequestID:    safeAuditValue(middleware.GetReqID(ctx)),
 				ProjectID:    projectID,
 				MountID:      mountID,
 				Tool:         tool,
@@ -956,11 +1017,11 @@ func (s *Server) callRaw(ctx context.Context, claims *auth.Claims, projectID, mo
 	if claims == nil || !claims.Scopes[scope] {
 		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant " + scope}
 	}
-	mount, err := s.store.GetMount(mountID)
+	mount, err := s.store.GetMountContext(ctx, mountID)
 	if err != nil || mount.ProjectID != projectID {
 		return nil, codedError{"PERMISSION_DENIED", "mount is not part of this project"}
 	}
-	luna, err := s.store.GetLuna(mount.LunaID)
+	luna, err := s.store.GetLunaContext(ctx, mount.LunaID)
 	if err != nil || luna.Revoked {
 		return nil, codedError{"LUNA_OFFLINE", "Luna is unavailable"}
 	}
@@ -1141,7 +1202,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 		if c == nil || !c.Scopes["files.read"] {
 			return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant files.read"}
 		}
-		mounts, err := s.store.ListMounts(p)
+		mounts, err := s.store.ListMountsContext(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -1196,7 +1257,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 	addToolWithProject(server, projectID, claims, "stop_process", "Stop a managed process group; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in processArgs) (any, error) {
 		out, err := s.call(ctx, c, p, in.MountID, "stop_process", "commands.execute", protocol.StopProcessRequest{ProcessID: in.ProcessID})
 		if err == nil {
-			_ = s.store.CloseTunnelsForProcess(p, in.MountID, in.ProcessID)
+			_ = s.store.CloseTunnelsForProcessContext(ctx, p, in.MountID, in.ProcessID)
 		}
 		return out, err
 	})
@@ -1207,10 +1268,10 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 		return s.createTunnel(ctx, c, p, in)
 	})
 	addToolWithProject(server, projectID, claims, "list_tunnels", "List temporary public tunnels for this project", "tunnels.manage", tunnelAnnotations(true, false), func(ctx context.Context, c *auth.Claims, p string, in listTunnelArgs) (any, error) {
-		return s.listTunnels(c, p, in)
+		return s.listTunnels(ctx, c, p, in)
 	})
 	addToolWithProject(server, projectID, claims, "close_tunnel", "Close a public tunnel immediately", "tunnels.manage", tunnelAnnotations(false, true), func(ctx context.Context, c *auth.Claims, p string, in closeTunnelArgs) (any, error) {
-		return s.closeTunnel(c, p, in.TunnelID)
+		return s.closeTunnel(ctx, c, p, in.TunnelID)
 	})
 }
 

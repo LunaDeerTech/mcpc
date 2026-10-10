@@ -47,7 +47,7 @@ func (s *Server) createTunnel(ctx context.Context, claims *auth.Claims, projectI
 	if claims == nil || !claims.Scopes["tunnels.manage"] {
 		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant tunnels.manage"}
 	}
-	mount, err := s.store.GetMount(in.MountID)
+	mount, err := s.store.GetMountContext(ctx, in.MountID)
 	if err != nil || mount.ProjectID != projectID || !mount.CanTunnel {
 		return nil, codedError{"PERMISSION_DENIED", "mount tunnel permission is disabled"}
 	}
@@ -73,18 +73,18 @@ func (s *Server) createTunnel(ctx context.Context, claims *auth.Claims, projectI
 	if ttl > maxTunnelTTL {
 		return nil, codedError{"INVALID_REQUEST", "expires_in_seconds may not exceed 86400"}
 	}
-	t, err := s.store.CreateTunnel(projectID, mount.ID, mount.LunaID, in.ProcessID, int(portFloat), time.Now().UTC().Add(ttl))
+	t, err := s.store.CreateTunnelContext(ctx, projectID, mount.ID, mount.LunaID, in.ProcessID, int(portFloat), time.Now().UTC().Add(ttl))
 	if err != nil {
 		return nil, err
 	}
 	return s.tunnelView(t), nil
 }
 
-func (s *Server) listTunnels(claims *auth.Claims, projectID string, in listTunnelArgs) (any, error) {
+func (s *Server) listTunnels(ctx context.Context, claims *auth.Claims, projectID string, in listTunnelArgs) (any, error) {
 	if claims == nil || !claims.Scopes["tunnels.manage"] {
 		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant tunnels.manage"}
 	}
-	items, err := s.store.ListTunnels(projectID)
+	items, err := s.store.ListTunnelsContext(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -98,15 +98,15 @@ func (s *Server) listTunnels(claims *auth.Claims, projectID string, in listTunne
 	return map[string]any{"project_id": projectID, "tunnels": out}, nil
 }
 
-func (s *Server) closeTunnel(claims *auth.Claims, projectID, tunnelID string) (any, error) {
+func (s *Server) closeTunnel(ctx context.Context, claims *auth.Claims, projectID, tunnelID string) (any, error) {
 	if claims == nil || !claims.Scopes["tunnels.manage"] {
 		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant tunnels.manage"}
 	}
-	t, err := s.store.GetTunnel(tunnelID)
+	t, err := s.store.GetTunnelContext(ctx, tunnelID)
 	if err != nil || t.ProjectID != projectID {
 		return nil, codedError{"NOT_FOUND", "tunnel not found"}
 	}
-	if err := s.store.CloseTunnel(tunnelID); err != nil {
+	if err := s.store.CloseTunnelContext(ctx, tunnelID); err != nil {
 		return nil, err
 	}
 	return map[string]any{"tunnel_id": tunnelID, "closed": true}, nil
@@ -192,6 +192,10 @@ func (s *Server) tunnelProxy(w http.ResponseWriter, r *http.Request) {
 	transport := &http.Transport{
 		Proxy:             nil,
 		ForceAttemptHTTP2: false,
+		// This transport belongs to one proxy request, so no later request
+		// can reuse its idle connection. Keeping it alive leaks the upstream
+		// WebSocket stream and its buffers/goroutines after every response.
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			return s.broker.OpenTunnelStream(ctx, t.LunaID, protocol.TunnelOpen{ProjectID: t.ProjectID, MountID: t.MountID, ProcessID: t.ProcessID})
 		},
@@ -297,13 +301,14 @@ func (s *Server) listProjectTunnels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) closeProjectTunnel(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	projectID, tunnelID := chi.URLParam(r, "project_id"), chi.URLParam(r, "tunnel_id")
-	t, err := s.store.GetTunnel(tunnelID)
+	t, err := s.store.GetTunnelContext(ctx, tunnelID)
 	if err != nil || t.ProjectID != projectID {
 		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "tunnel not found"})
 		return
 	}
-	if err := s.store.CloseTunnel(tunnelID); err != nil {
+	if err := s.store.CloseTunnelContext(ctx, tunnelID); err != nil {
 		auth.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -311,8 +316,9 @@ func (s *Server) closeProjectTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteProjectTunnel(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	projectID, tunnelID := chi.URLParam(r, "project_id"), chi.URLParam(r, "tunnel_id")
-	tunnel, err := s.store.GetTunnel(tunnelID)
+	tunnel, err := s.store.GetTunnelContext(ctx, tunnelID)
 	if err != nil || tunnel.ProjectID != projectID {
 		auth.JSON(w, http.StatusNotFound, map[string]string{"error": "tunnel not found"})
 		return

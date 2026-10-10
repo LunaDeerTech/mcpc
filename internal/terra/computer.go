@@ -24,7 +24,7 @@ func addComputerTools(s *Server, server *mcp.Server, projectID string, claims *a
 		if c == nil || !c.Scopes[scope] {
 			return nil, codedError{"PERMISSION_DENIED", "token does not grant computer.use"}
 		}
-		mounts, err := s.store.ListMounts(p)
+		mounts, err := s.store.ListMountsContext(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -33,7 +33,7 @@ func addComputerTools(s *Server, server *mcp.Server, projectID string, claims *a
 			if !mount.CanComputer {
 				continue
 			}
-			luna, err := s.store.GetLuna(mount.LunaID)
+			luna, err := s.store.GetLunaContext(ctx, mount.LunaID)
 			if err != nil || luna.Revoked {
 				continue
 			}

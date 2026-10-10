@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,25 +100,20 @@ func Open(path string) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("database path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create database directory: %w", err)
+	dsn, filePath, err := sqliteDSN(path)
+	if err != nil {
+		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	if filePath != "" {
+		if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=2000",
-		"PRAGMA synchronous=NORMAL",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("%s: %w", pragma, err)
-		}
-	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		db.Close()
@@ -127,15 +123,67 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+	if info, statErr := os.Stat(filePath); statErr == nil && !info.IsDir() {
 		// The database and SQLite WAL/SHM sidecars contain session and OAuth
 		// token hashes. Keep all of them private when the host's umask is more
 		// permissive than expected.
 		for _, suffix := range []string{"", "-wal", "-shm"} {
-			_ = os.Chmod(path+suffix, 0o600)
+			_ = os.Chmod(filePath+suffix, 0o600)
 		}
 	}
 	return s, nil
+}
+
+func sqliteDSN(path string) (dsn, filePath string, err error) {
+	var uri *url.URL
+	if strings.HasPrefix(path, "file:") {
+		uri, err = url.Parse(path)
+		if err != nil {
+			return "", "", fmt.Errorf("parse sqlite URI: %w", err)
+		}
+		filePath = uri.Path
+		if uri.Opaque != "" {
+			filePath, err = url.PathUnescape(uri.Opaque)
+			if err != nil {
+				return "", "", fmt.Errorf("parse sqlite URI path: %w", err)
+			}
+		}
+		if len(filePath) > 1 && filePath[0] == '/' && filepath.VolumeName(filepath.FromSlash(filePath[1:])) != "" {
+			filePath = filePath[1:]
+		}
+	} else if path == ":memory:" || strings.HasPrefix(path, ":memory:?") {
+		uri, err = url.Parse("file:" + path)
+		if err != nil {
+			return "", "", fmt.Errorf("parse sqlite memory URI: %w", err)
+		}
+	} else {
+		filePath, err = filepath.Abs(path)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve database path: %w", err)
+		}
+		// Escape filesystem names before adding query parameters so characters
+		// such as '?' and '#' remain part of the filename.
+		uriPath := filepath.ToSlash(filePath)
+		if !strings.HasPrefix(uriPath, "/") {
+			uriPath = "/" + uriPath // Windows drive letters belong in the path, not the URI host.
+		}
+		uri = &url.URL{Scheme: "file", Path: uriPath}
+	}
+	query, err := url.ParseQuery(uri.RawQuery)
+	if err != nil {
+		return "", "", fmt.Errorf("parse sqlite URI query: %w", err)
+	}
+	if filePath == ":memory:" || query.Get("mode") == "memory" {
+		filePath = ""
+	}
+	// database/sql may discard a connection when a transaction's context is
+	// canceled. The driver must configure replacements as well as the first
+	// connection; executing these PRAGMAs only at startup loses this state.
+	for _, pragma := range []string{"busy_timeout=2000", "journal_mode=WAL", "foreign_keys=ON", "synchronous=NORMAL"} {
+		query.Add("_pragma", pragma)
+	}
+	uri.RawQuery = query.Encode()
+	return uri.String(), filepath.FromSlash(filePath), nil
 }
 
 func (s *Store) DB() *sql.DB { return s.db }
@@ -661,10 +709,14 @@ func (s *Store) EnrollLuna(token, publicKey, version, goos, arch string) (*Luna,
 }
 
 func (s *Store) GetLuna(id string) (*Luna, error) {
+	return s.GetLunaContext(context.Background(), id)
+}
+
+func (s *Store) GetLunaContext(ctx context.Context, id string) (*Luna, error) {
 	var l Luna
 	var revoked int
 	var seen string
-	err := s.db.QueryRow(`SELECT id,name,public_key,version,os,arch,revoked,last_seen,keep_awake_mode,keep_awake_revision FROM lunas WHERE id=?`, id).Scan(&l.ID, &l.Name, &l.PublicKey, &l.Version, &l.OS, &l.Arch, &revoked, &seen, &l.KeepAwakeMode, &l.KeepAwakeRevision)
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,public_key,version,os,arch,revoked,last_seen,keep_awake_mode,keep_awake_revision FROM lunas WHERE id=?`, id).Scan(&l.ID, &l.Name, &l.PublicKey, &l.Version, &l.OS, &l.Arch, &revoked, &seen, &l.KeepAwakeMode, &l.KeepAwakeRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -942,9 +994,13 @@ func boolInt(v bool) int {
 }
 
 func (s *Store) GetMount(id string) (*Mount, error) {
+	return s.GetMountContext(context.Background(), id)
+}
+
+func (s *Store) GetMountContext(ctx context.Context, id string) (*Mount, error) {
 	var m Mount
 	var r, w, x, h, t, c int
-	err := s.db.QueryRow(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c)
+	err := s.db.QueryRowContext(ctx, `SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c)
 	if err != nil {
 		return nil, err
 	}
@@ -956,7 +1012,11 @@ func (s *Store) GetMount(id string) (*Mount, error) {
 }
 
 func (s *Store) ListMounts(projectID string) ([]Mount, error) {
-	rows, err := s.db.Query(`SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
+	return s.ListMountsContext(context.Background(), projectID)
+}
+
+func (s *Store) ListMountsContext(ctx context.Context, projectID string) ([]Mount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -1090,23 +1150,52 @@ func (s *Store) RecordOAuthEventContext(ctx context.Context, record AuditRecord)
 	return s.recordAuditEventContext(ctx, record)
 }
 
-func (s *Store) recordAuditEventContext(ctx context.Context, record AuditRecord) error {
-	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
+const insertAuditEventSQL = `
 INSERT INTO audit_events(
   id,created_at,project_id,mount_id,tool,method,category,outcome,code,
   duration_ms,bytes,input_bytes,input_sha256,output_sha256,
   request_id,endpoint,grant_type,client_id_hash,http_status,
   diagnostic_code,audit_queue_delay_ms
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		uuid.NewString(), now.Format(time.RFC3339Nano), record.ProjectID, record.MountID,
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+
+func auditEventArgs(record AuditRecord) []any {
+	return []any{
+		uuid.NewString(), time.Now().UTC().Format(time.RFC3339Nano), record.ProjectID, record.MountID,
 		record.Tool, record.Method, record.Category, record.Outcome, record.Code,
 		record.Duration.Milliseconds(), record.OutputBytes, record.InputBytes,
 		record.InputSHA256, record.OutputSHA256, record.RequestID, record.Endpoint,
 		record.GrantType, record.ClientIDHash, record.HTTPStatus, record.DiagnosticCode,
 		record.AuditQueueDelayMS,
-	)
+	}
+}
+
+func (s *Store) recordAuditEventContext(ctx context.Context, record AuditRecord) error {
+	_, err := s.db.ExecContext(ctx, insertAuditEventSQL, auditEventArgs(record)...)
 	return err
+}
+
+// RecordAuditEventsContext writes a batch atomically, acquiring the database
+// connection once. Callers should keep batches small to bound connection use.
+func (s *Store) RecordAuditEventsContext(ctx context.Context, records []AuditRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, insertAuditEventSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, record := range records {
+		if _, err := stmt.ExecContext(ctx, auditEventArgs(record)...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) PruneAuditEvents(before time.Time) error {

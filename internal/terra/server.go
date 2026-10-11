@@ -219,8 +219,10 @@ func (s *Server) startAuditWorkers() {
 				s.auditPending.Add(-int64(len(batch)))
 			case <-ticker.C:
 				pruneCtx, pruneCancel := context.WithTimeout(ctx, 2*time.Second)
+				pruneStarted := time.Now()
 				if err := s.store.PruneAuditEventsContext(pruneCtx, time.Now().UTC().Add(-store.AuditRetention)); err != nil {
-					log.Printf("audit retention cleanup failed error=%v", err)
+					stats := s.store.DB().Stats()
+					log.Printf("audit retention cleanup failed error=%v duration_ms=%d context_error=%v db_open=%d db_in_use=%d db_idle=%d db_wait_count=%d db_wait_ms=%d", err, time.Since(pruneStarted).Milliseconds(), pruneCtx.Err(), stats.OpenConnections, stats.InUse, stats.Idle, stats.WaitCount, stats.WaitDuration.Milliseconds())
 				}
 				pruneCancel()
 			case <-ctx.Done():
@@ -588,8 +590,8 @@ func (s *Server) serveFrontend(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	// Ping only checks connection acquisition in the SQLite driver. Exercise
-	// a real table read so readiness also detects a locked/unreadable database.
+	// The SQLite driver's Ping executes SELECT 1. Read an actual table so
+	// readiness also exercises the application's database, with a deadline.
 	var hasProjects int
 	if err := s.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects)`).Scan(&hasProjects); err != nil {
 		log.Printf("readiness failed error=%v", err)

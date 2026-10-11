@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"net/url"
 	"os"
@@ -12,8 +13,9 @@ import (
 	"time"
 )
 
-// Cancel an actual transaction: database/sql discards this driver's connection
-// during automatic rollback, as it can do after an OAuth request disconnects.
+// Cancel an actual transaction as an OAuth request disconnect can do. Drivers
+// with session validation may safely retain this connection after rollback;
+// discard it explicitly in that case so the test still exercises replacement.
 func cancelStoreTransaction(t *testing.T, s *Store) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -28,12 +30,23 @@ func cancelStoreTransaction(t *testing.T, s *Store) {
 	defer timer.Stop()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
-	for s.DB().Stats().OpenConnections != 0 {
+	for s.DB().Stats().InUse != 0 {
 		select {
 		case <-timer.C:
 			t.Fatalf("canceled transaction did not release its connection: %+v", s.DB().Stats())
 		case <-ticker.C:
 		}
+	}
+	if s.DB().Stats().OpenConnections == 0 {
+		return
+	}
+	conn, err := s.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.Raw(func(any) error { return driver.ErrBadConn }); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("discard retained connection: %v", err)
 	}
 }
 

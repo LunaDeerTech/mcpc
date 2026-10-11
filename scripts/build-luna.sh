@@ -2,7 +2,7 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-version="${MCPC_VERSION:-0.5.2}"
+version="${MCPC_VERSION:-0.5.3}"
 out="${MCPC_LUNA_DIR:-artifacts/luna}"
 targets="${MCPC_LUNA_TARGETS:-darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64}"
 # A release must never silently ship a Darwin binary without computer use.

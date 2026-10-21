@@ -55,6 +55,9 @@ type Service struct {
 	cimdFetch           func(context.Context, string) (cimdFetchResult, error)
 	cimdHTTPClient      *http.Client
 	cimdHostValidator   func(context.Context, string) error
+	oauthSettingsSaveMu sync.Mutex
+	oauthSettingsMu     sync.RWMutex
+	oauthSettings       store.OAuthSettings
 }
 
 type rateEntry struct {
@@ -182,6 +185,14 @@ func New(s *store.Store, publicURL, adminSecret string) (*Service, error) {
 	// A password change followed by a restart must invalidate old browser
 	// sessions immediately, rather than waiting for their normal expiry.
 	if _, err := s.DB().Exec(`DELETE FROM web_sessions WHERE password_fingerprint<>?`, passwordFingerprint(adminSecret)); err != nil {
+		return nil, err
+	}
+	settings, err := s.GetOAuthSettings(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	service.oauthSettings, err = normalizeOAuthSettings(settings)
+	if err != nil {
 		return nil, err
 	}
 	return service, nil
@@ -655,6 +666,16 @@ func (a *Service) RegisterClient(w http.ResponseWriter, r *http.Request) {
 		JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
 		return
 	}
+	if err := a.checkRedirectPolicy(r.Context(), meta.RedirectURIs); err != nil {
+		var policyError *oauthError
+		if errors.As(err, &policyError) && policyError.diagnostic == "redirect_uri_not_allowed" {
+			markOAuthDiagnostic(r, policyError.diagnostic)
+			JSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
+		} else {
+			writeOAuthError(w, r, err)
+		}
+		return
+	}
 	clientID := "mcpc_" + uuid.NewString()
 	meta.ClientID = clientID
 	meta.ClientIDIssuedAt = time.Now().UTC().Unix()
@@ -770,29 +791,6 @@ func containsAll(allowed []string, requested []string) bool {
 			return false
 		}
 		seen[value] = true
-	}
-	return true
-}
-
-func validRedirects(redirects []string) bool {
-	for _, raw := range redirects {
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" {
-			return false
-		}
-		host := strings.ToLower(u.Hostname())
-		switch strings.ToLower(u.Scheme) {
-		case "http":
-			if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-				return false
-			}
-		case "https":
-			if host != "localhost" && host != "127.0.0.1" && host != "::1" && host != "chatgpt.com" && !strings.HasSuffix(host, ".chatgpt.com") && host != "chat.openai.com" && !strings.HasSuffix(host, ".chat.openai.com") {
-				return false
-			}
-		default:
-			return false
-		}
 	}
 	return true
 }
@@ -1054,6 +1052,11 @@ func (a *Service) validClientRedirect(clientID, redirect string) bool {
 }
 
 func (a *Service) validClientRedirectContext(ctx context.Context, clientID, redirect string) (clientMetadata, error) {
+	// Check the actual callback with the current policy even when client
+	// metadata came from the CIMD cache or the built-in ChatGPT registration.
+	if err := a.checkRedirectPolicy(ctx, []string{redirect}); err != nil {
+		return clientMetadata{}, err
+	}
 	metadata, err := a.loadClientMetadata(ctx, clientID)
 	if err != nil {
 		return clientMetadata{}, err
@@ -1152,7 +1155,7 @@ func (a *Service) issueAuthorizationCode(w http.ResponseWriter, r *http.Request,
 	http.Redirect(w, r, redirect.String(), http.StatusFound)
 }
 
-var consentPage = template.Must(template.New("consent").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCPC Authorization</title><style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:8vh auto;padding:1rem;background:#f6f7f9}main{background:#fff;padding:2rem;border:1px solid #ddd;border-radius:12px}input,button{width:100%;box-sizing:border-box;padding:.7rem;margin:.45rem 0;font:inherit}button{background:#111;color:#fff;border:0;border-radius:6px}.error{color:#a11}</style></head><body><main><h1>Authorize MCPC</h1><p>ChatGPT is requesting access to this project.</p><p><code>{{.Scope}}</code></p>{{if .Error}}<p class="error">{{.Error}}</p>{{end}}<form method="post">{{range $k,$vals := .Params}}{{range $vals}}<input type="hidden" name="{{$k}}" value="{{.}}">{{end}}{{end}}{{if .NeedsPassword}}<label>terra password<input type="password" name="password" required autofocus></label>{{else}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}<button type="submit">Allow</button></form></main></body></html>`))
+var consentPage = template.Must(template.New("consent").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCPC Authorization</title><style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:8vh auto;padding:1rem;background:#f6f7f9}main{background:#fff;padding:2rem;border:1px solid #ddd;border-radius:12px}input,button{width:100%;box-sizing:border-box;padding:.7rem;margin:.45rem 0;font:inherit}button{background:#111;color:#fff;border:0;border-radius:6px}.error{color:#a11}</style></head><body><main><h1>Authorize MCPC</h1><p>An MCP client is requesting access to this project.</p><p><code>{{.Scope}}</code></p>{{if .Error}}<p class="error">{{.Error}}</p>{{end}}<form method="post">{{range $k,$vals := .Params}}{{range $vals}}<input type="hidden" name="{{$k}}" value="{{.}}">{{end}}{{end}}{{if .NeedsPassword}}<label>terra password<input type="password" name="password" required autofocus></label>{{else}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}<button type="submit">Allow</button></form></main></body></html>`))
 
 func (a *Service) renderConsent(w http.ResponseWriter, r *http.Request, q url.Values, message string, needsPassword bool, csrf string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

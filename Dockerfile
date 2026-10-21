@@ -13,7 +13,7 @@ COPY third_party/coder-websocket/websocket.go third_party/coder-websocket/websoc
 RUN go mod download
 COPY . .
 COPY --from=web /src/cmd/mcpc-terra/webdist ./cmd/mcpc-terra/webdist
-ARG MCPC_VERSION=0.5.3
+ARG MCPC_VERSION=0.5.4
 # The macOS CI job places signed native helpers in internal/computer/native/bin
 # before this Linux cross-build. The script fails explicitly if they are absent.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${MCPC_VERSION}" -o /out/mcpc-terra ./cmd/mcpc-terra && \

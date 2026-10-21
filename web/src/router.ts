@@ -8,6 +8,7 @@ import OAuthConsentPage from "./pages/OAuthConsentPage.vue";
 import AuditPage from "./pages/AuditPage.vue";
 import ProjectDetailPage from "./pages/ProjectDetailPage.vue";
 import ProjectListPage from "./pages/ProjectListPage.vue";
+import SettingsPage from "./pages/SettingsPage.vue";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -43,6 +44,7 @@ const router = createRouter({
           meta: { title: "项目详情" },
         },
         { path: "audit", component: AuditPage, meta: { title: "审计" } },
+        { path: "settings", component: SettingsPage, meta: { title: "配置" } },
         {
           path: ":pathMatch(.*)*",
           component: () => import("./pages/NotFoundPage.vue"),

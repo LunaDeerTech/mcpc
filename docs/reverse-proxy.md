@@ -14,7 +14,7 @@ The proxy must:
   credential;
 - forward `OPTIONS` and preserve `Access-Control-*` response headers for the
   public `/mcp/*`, `/oauth/*`, and `/.well-known/*` endpoints; Terra restricts
-  browser CORS to the official ChatGPT/Codex origins;
+  browser CORS using the shared OAuth/MCP host allowlist on the Settings page;
 - forward `/mcp/*` request and response bodies without buffering so Streamable
   HTTP can stream;
 - forward `Upgrade`, `Connection`, and WebSocket frames for `/agent/v1/connect` and `/agent/v1/tunnel-stream`;

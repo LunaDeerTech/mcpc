@@ -8,6 +8,7 @@ import {
   Network,
   X,
   RefreshCw,
+  Settings,
 } from "lucide-vue-next";
 import { onMounted, onBeforeUnmount, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -26,6 +27,7 @@ const items = [
   { to: "/lunas", label: "Luna", icon: Monitor },
   { to: "/projects", label: "项目", icon: Network },
   { to: "/audit", label: "审计", icon: ClipboardList },
+  { to: "/settings", label: "配置", icon: Settings },
 ];
 const active = (to: string) =>
   to === "/" ? route.path === "/" : route.path.startsWith(to);

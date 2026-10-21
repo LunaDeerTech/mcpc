@@ -12,6 +12,7 @@ import type {
   MCPTokenResult,
   MCPTokenStatus,
   Overview,
+  OAuthSettings,
   Project,
   SessionResult,
   TunnelPage,
@@ -122,6 +123,14 @@ export async function logout() {
   await api<void>("/api/v1/session", { method: "DELETE" });
   setCSRFToken("");
 }
+
+export const getOAuthSettings = () =>
+  api<OAuthSettings>("/api/v1/settings/oauth");
+export const updateOAuthSettings = (settings: OAuthSettings) =>
+  api<OAuthSettings>("/api/v1/settings/oauth", {
+    method: "PUT",
+    body: JSON.stringify(settings),
+  });
 
 export const listLunas = () => api<Luna[]>("/api/v1/lunas");
 export const createLuna = (name: string) =>

@@ -338,7 +338,10 @@ CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DES
 	if err := s.migrateComputerPermission(); err != nil {
 		return err
 	}
-	return s.migrateLunaKeepAwake()
+	if err := s.migrateLunaKeepAwake(); err != nil {
+		return err
+	}
+	return s.migrateOAuthSettings()
 }
 
 func (s *Store) migrateAuditEvents() error {

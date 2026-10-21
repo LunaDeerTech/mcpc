@@ -41,7 +41,7 @@ import (
 //go:embed assets/install.sh assets/install.ps1
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.5.3"
+const defaultVersion = "0.5.4"
 
 type Config struct {
 	ListenAddr       string
@@ -293,7 +293,7 @@ func (s *Server) routes() http.Handler {
 	// preflight requests are bounded and visible in the OAuth diagnostics.
 	r.Use(oauthTimeoutMiddleware)
 	r.Use(s.oauthAuditMiddleware)
-	r.Use(chatGPTCORS)
+	r.Use(s.publicCORS)
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -369,6 +369,8 @@ func (s *Server) routes() http.Handler {
 	r.Delete("/api/v1/session", s.auth.Session)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(s.auth.RequireSession)
+		api.Get("/settings/oauth", s.getOAuthSettings)
+		api.Put("/settings/oauth", s.updateOAuthSettings)
 		api.Get("/overview", s.overview)
 		api.Get("/lunas", s.listLunas)
 		api.Post("/lunas", s.createLuna)
@@ -408,6 +410,7 @@ func (s *Server) routes() http.Handler {
 	r.With(s.auth.RequireSession).Get("/projects", s.frontendPage)
 	r.With(s.auth.RequireSession).Get("/projects/{project_id}", s.frontendPage)
 	r.With(s.auth.RequireSession).Get("/audit", s.frontendPage)
+	r.With(s.auth.RequireSession).Get("/settings", s.frontendPage)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		// Keep unknown API/protocol paths as API errors instead of serving the
 		// SPA index, which makes client-side failures much easier to diagnose.
@@ -426,10 +429,9 @@ func (s *Server) routes() http.Handler {
 	return r
 }
 
-// chatGPTCORS permits the browser-based ChatGPT/Codex connector setup and
-// token refresh flows to read public MCP/OAuth responses. The MCP endpoint is
-// otherwise server-to-server, so do not expose CORS to arbitrary origins.
-func chatGPTCORS(next http.Handler) http.Handler {
+// publicCORS uses the same host allowlist as OAuth callback validation to
+// permit configured browser origins to read public MCP/OAuth responses.
+func (s *Server) publicCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !corsPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
@@ -437,17 +439,23 @@ func chatGPTCORS(next http.Handler) http.Handler {
 		}
 
 		origin := r.Header.Get("Origin")
+		w.Header().Add("Vary", "Origin")
 		if origin == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !isChatGPTOrigin(origin) {
+		settings, err := s.auth.OAuthSettings(r.Context())
+		if err != nil {
+			auth.NoStore(w)
+			auth.JSON(w, http.StatusServiceUnavailable, map[string]string{"error": "settings_unavailable"})
+			return
+		}
+		if !auth.CORSOriginAllowed(origin, settings.AllowedHosts) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
 		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Add("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Last-Event-ID, Mcp-Protocol-Version, Mcp-Session-Id")
 		w.Header().Set("Access-Control-Expose-Headers", "Last-Event-ID, Mcp-Session-Id, WWW-Authenticate, X-Request-ID")
@@ -478,15 +486,6 @@ func corsPath(requestPath string) bool {
 		requestPath == "/oauth/revoke" ||
 		strings.HasPrefix(requestPath, "/mcp/") ||
 		strings.HasPrefix(requestPath, "/.well-known/")
-}
-
-func isChatGPTOrigin(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "chatgpt.com" || strings.HasSuffix(host, ".chatgpt.com") || host == "chat.openai.com" || strings.HasSuffix(host, ".chat.openai.com")
 }
 
 func (s *Server) oauthAuthorizePage(w http.ResponseWriter, r *http.Request) {

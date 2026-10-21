@@ -1,3 +1,7 @@
+export interface OAuthSettings {
+  allowed_hosts: string[];
+}
+
 export interface Luna {
   id: string;
   name: string;

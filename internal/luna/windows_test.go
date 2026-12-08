@@ -106,11 +106,11 @@ func TestWindowsCommandIdentity(t *testing.T) {
 	}
 	for _, flag := range []string{"--config", "-config"} {
 		line := windows.ComposeCommandLine([]string{`C:\Program Files\MCPC\mcpc-luna.exe`, "run", flag, config})
-		if !lunaCommandMatches(line, normalized) {
+		if !lunaCommandMatches(line, normalized, true) {
 			t.Fatalf("did not match %q", line)
 		}
 		line = windows.ComposeCommandLine([]string{"mcpc-luna.exe", "run", flag + "=" + config})
-		if !lunaCommandMatches(line, normalized) {
+		if !lunaCommandMatches(line, normalized, true) {
 			t.Fatalf("did not match %q", line)
 		}
 	}
@@ -119,7 +119,7 @@ func TestWindowsCommandIdentity(t *testing.T) {
 		{"mcpc-luna.exe", "stop", "--config", config},
 		{"mcpc-luna.exe", "run", "--config", config + ".other"},
 	} {
-		if lunaCommandMatches(windows.ComposeCommandLine(args), normalized) {
+		if lunaCommandMatches(windows.ComposeCommandLine(args), normalized, true) {
 			t.Fatalf("unexpected match: %v", args)
 		}
 	}

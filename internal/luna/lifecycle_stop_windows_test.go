@@ -122,3 +122,43 @@ func TestWindowsExpectedPIDAndLegacyProcess(t *testing.T) {
 		t.Fatal("legacy process still running")
 	}
 }
+
+func TestWindowsAmbiguousConfigDoesNotIdentifyInstance(t *testing.T) {
+	config, err := normalizeConfigPath("relative.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"mcpc-luna.exe", "run", "--config="},
+		{"mcpc-luna.exe", "run", "--config", config, "--config="},
+		{"mcpc-luna.exe", "run", "--config", config, "-config", config + ".other"},
+	} {
+		line := windows.ComposeCommandLine(args)
+		if lunaCommandMatches(line, config, true) || lunaCommandMatches(line, config, false) {
+			t.Fatalf("ambiguous configuration accepted: %v", args)
+		}
+	}
+}
+
+func TestWindowsRelativeForegroundConfigStatusOnly(t *testing.T) {
+	exe := windowsTestExecutable(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	config := filepath.Join(dir, "relative.json")
+	cmd := exec.Command(exe, "run", "--config", "relative.json")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	waitFor(t, 5*time.Second, func() bool {
+		state, err := readInstanceState(config + ".state.json")
+		return err == nil && state.PID == cmd.Process.Pid
+	})
+	status, err := Status(config, "")
+	if err != nil || !status.Running || status.PID != cmd.Process.Pid {
+		t.Fatalf("relative foreground config was not reported: %#v %v", status, err)
+	}
+	if err := StopPID(config, cmd.Process.Pid); err == nil || !processAlive(cmd.Process.Pid) {
+		t.Fatalf("relative argument allowed termination: %v", err)
+	}
+}

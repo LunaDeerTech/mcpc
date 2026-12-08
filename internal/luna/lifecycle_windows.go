@@ -71,7 +71,7 @@ func stopRunningInstance(status InstanceStatus) error {
 		return fmt.Errorf("open Luna process %d for termination under the current account: %w", status.PID, err)
 	}
 	defer windows.CloseHandle(handle)
-	if !windowsProcessMatches(handle, status.ConfigPath) || !windowsProcessOwnedByCaller(handle) {
+	if !windowsProcessMatches(handle, status.ConfigPath, true) || !windowsProcessOwnedByCaller(handle) {
 		if exited, _ := waitWindowsProcess(handle, 0); exited {
 			return nil
 		}
@@ -154,7 +154,7 @@ func processCommandLine(handle windows.Handle) string {
 	return windows.UTF16ToString(unsafe.Slice(value.Buffer, int(value.Length)/2))
 }
 
-func lunaCommandMatches(line, configPath string) bool {
+func lunaCommandMatches(line, configPath string, requireAbsolute bool) bool {
 	args, err := windows.DecomposeCommandLine(line)
 	if err != nil || len(args) < 2 {
 		return false
@@ -170,28 +170,27 @@ func lunaCommandMatches(line, configPath string) bool {
 	}
 	matched := false
 	for ; index < len(args); index++ {
-		value := ""
-		if args[index] == "--config" || args[index] == "-config" {
+		flag, value, inline := strings.Cut(args[index], "=")
+		if flag != "--config" && flag != "-config" {
+			continue
+		}
+		if !inline {
 			index++
 			if index >= len(args) {
 				return false
 			}
 			value = args[index]
-		} else if strings.HasPrefix(args[index], "--config=") {
-			value = strings.TrimPrefix(args[index], "--config=")
-		} else if strings.HasPrefix(args[index], "-config=") {
-			value = strings.TrimPrefix(args[index], "-config=")
 		}
-		if value != "" {
-			if !filepath.IsAbs(value) || matched {
-				return false
-			}
-			normalized, err := normalizeConfigPath(value)
-			if err != nil || !strings.EqualFold(normalized, configPath) {
-				return false
-			}
-			matched = true
+		// Foreground runs historically report status from their launch
+		// directory. Never use that working-directory assumption to stop.
+		if matched || strings.TrimSpace(value) == "" || (requireAbsolute && !filepath.IsAbs(value)) {
+			return false
 		}
+		normalized, err := normalizeConfigPath(value)
+		if err != nil || !strings.EqualFold(normalized, configPath) {
+			return false
+		}
+		matched = true
 	}
 	return matched
 }
@@ -201,13 +200,13 @@ func windowsLunaExecutable(path string) bool {
 	return name == "mcpc-luna.exe" || strings.HasPrefix(name, "mcpc-luna-") && strings.HasSuffix(name, ".exe")
 }
 
-func windowsProcessMatches(handle windows.Handle, configPath string) bool {
+func windowsProcessMatches(handle windows.Handle, configPath string, requireAbsolute bool) bool {
 	executable := make([]uint16, 32768)
 	size := uint32(len(executable))
 	if err := windows.QueryFullProcessImageName(handle, 0, &executable[0], &size); err != nil || !windowsLunaExecutable(windows.UTF16ToString(executable[:size])) {
 		return false
 	}
-	return lunaCommandMatches(processCommandLine(handle), configPath)
+	return lunaCommandMatches(processCommandLine(handle), configPath, requireAbsolute)
 }
 
 // Read-only status can inspect another account when Windows grants query
@@ -235,7 +234,7 @@ func processMatches(pid int, configPath string) bool {
 		return false
 	}
 	defer windows.CloseHandle(handle)
-	return windowsProcessMatches(handle, configPath)
+	return windowsProcessMatches(handle, configPath, false)
 }
 
 func legacyProcessIDs(configPath string) []int {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -44,6 +45,52 @@ func processAlive(pid int) bool {
 		return errors.Is(err, syscall.EPERM)
 	}
 	return !processZombie(pid)
+}
+
+func lunaArgsMatch(pid int, args []string, configPath string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	// A legacy shell launcher can have its interpreter first in argv.
+	switch filepath.Base(args[0]) {
+	case "sh", "bash", "dash":
+		if len(args) < 3 || strings.HasPrefix(args[1], "-") {
+			return false
+		}
+		args = args[1:]
+	}
+	exe := filepath.Base(args[0])
+	if exe != "mcpc-luna" && !strings.HasPrefix(exe, "mcpc-luna-") {
+		return false
+	}
+	args = args[1:]
+	if args[0] == "run" {
+		args = args[1:]
+	} else if !strings.HasPrefix(args[0], "-") {
+		return false
+	}
+	for i, arg := range args {
+		flag, value, inline := strings.Cut(arg, "=")
+		if flag != "--config" && flag != "-config" {
+			continue
+		}
+		if !inline && i+1 < len(args) {
+			value = args[i+1]
+		}
+		if value == "" {
+			return false
+		}
+		if !filepath.IsAbs(value) {
+			cwd, err := processWorkingDirectory(pid)
+			if err != nil {
+				return false
+			}
+			value = filepath.Join(cwd, value)
+		}
+		normalized, err := normalizeConfigPath(value)
+		return err == nil && normalized == configPath
+	}
+	return false
 }
 
 func detachedRunCommand(executable, configPath string) (*exec.Cmd, logCloser, error) {

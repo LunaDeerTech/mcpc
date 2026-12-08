@@ -22,49 +22,11 @@ func processMatches(pid int, configPath string) bool {
 		return false
 	}
 	args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
-	if len(args) < 2 {
-		return false
-	}
-	// Linux records the interpreter first for a legacy launcher script.
-	switch filepath.Base(args[0]) {
-	case "sh", "bash", "dash":
-		if len(args) < 3 || strings.HasPrefix(args[1], "-") {
-			return false
-		}
-		args = args[1:]
-	}
-	exe := filepath.Base(args[0])
-	if exe != "mcpc-luna" && !strings.HasPrefix(exe, "mcpc-luna-") {
-		return false
-	}
-	args = args[1:]
-	if args[0] == "run" {
-		args = args[1:]
-	} else if !strings.HasPrefix(args[0], "-") {
-		return false
-	}
-	for i, arg := range args {
-		flag, value, inline := strings.Cut(arg, "=")
-		if flag != "--config" && flag != "-config" {
-			continue
-		}
-		if !inline && i+1 < len(args) {
-			value = args[i+1]
-		}
-		if value == "" {
-			return false
-		}
-		if !filepath.IsAbs(value) {
-			cwd, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd"))
-			if err != nil {
-				return false
-			}
-			value = filepath.Join(cwd, value)
-		}
-		normalized, err := normalizeConfigPath(value)
-		return err == nil && normalized == configPath
-	}
-	return false
+	return lunaArgsMatch(pid, args, configPath)
+}
+
+func processWorkingDirectory(pid int) (string, error) {
+	return os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd"))
 }
 
 func processZombie(pid int) bool {

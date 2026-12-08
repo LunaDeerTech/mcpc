@@ -3,10 +3,16 @@
 package luna
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 func processZombie(pid int) bool {
@@ -14,65 +20,51 @@ func processZombie(pid int) bool {
 	return err == nil && strings.HasPrefix(strings.TrimSpace(string(state)), "Z")
 }
 
-func processCommandLine(pid int) string {
-	command := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=")
-	output, err := command.Output()
-	if err != nil {
-		return ""
+// kern.procargs2 stores argc, the executable path with padding, and NUL-terminated
+// argv. Read only argc arguments; the data following argv can contain environment.
+func darwinProcessArgs(data []byte) []string {
+	if len(data) < 4 {
+		return nil
 	}
-	return strings.TrimSpace(string(output))
+	count := uint64(binary.NativeEndian.Uint32(data))
+	_, tail, found := bytes.Cut(data[4:], []byte{0})
+	tail = bytes.TrimLeft(tail, "\x00")
+	if !found || count == 0 || count > uint64(len(tail)) {
+		return nil
+	}
+	var args []string
+	for uint64(len(args)) < count {
+		value, remaining, ok := bytes.Cut(tail, []byte{0})
+		if !ok {
+			return nil
+		}
+		args = append(args, string(value))
+		tail = remaining
+	}
+	return args
 }
 
 func processMatches(pid int, configPath string) bool {
 	if pid == os.Getpid() {
 		return true
 	}
-	line := processCommandLine(pid)
-	return lunaCommandMatches(line, configPath)
-}
-
-func lunaCommandMatches(line, configPath string) bool {
-	if line == "" || !strings.Contains(line, "mcpc-luna") || !hasConfigArgument(line, configPath) {
+	data, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil {
 		return false
 	}
-	return strings.Contains(line, " run ") || strings.Contains(line, "mcpc-luna --config")
+	return lunaArgsMatch(pid, darwinProcessArgs(data), configPath)
 }
 
-func hasConfigArgument(line, configPath string) bool {
-	pair := "--config " + configPath
-	equal := "--config=" + configPath
-	if index := strings.Index(line, pair); index >= 0 {
-		next := index + len(pair)
-		if next == len(line) || line[next] == ' ' {
-			return true
-		}
+func processWorkingDirectory(pid int) (string, error) {
+	out, err := exec.Command("/usr/sbin/lsof", "-nP", "-a", "-d", "cwd", "-p", strconv.Itoa(pid), "-Fn").Output()
+	if err != nil {
+		return "", err
 	}
-	if index := strings.Index(line, equal); index >= 0 {
-		next := index + len(equal)
-		if next == len(line) || line[next] == ' ' {
-			return true
-		}
+	_, cwd, ok := strings.Cut(strings.TrimSuffix(string(out), "\n"), "\nn")
+	if !ok || !filepath.IsAbs(cwd) {
+		return "", errors.New("process working directory unavailable")
 	}
-	// ps may print a symlinked spelling of the path that was passed to the
-	// process (for example /var versus /private/var on macOS). Compare parsed
-	// argument values after applying the same normalization used by the lock.
-	fields := strings.Fields(line)
-	for index, field := range fields {
-		candidate := ""
-		switch {
-		case field == "--config" && index+1 < len(fields):
-			candidate = fields[index+1]
-		case strings.HasPrefix(field, "--config="):
-			candidate = strings.TrimPrefix(field, "--config=")
-		}
-		if candidate == "" {
-			continue
-		}
-		if normalized, err := normalizeConfigPath(candidate); err == nil && normalized == configPath {
-			return true
-		}
-	}
-	return false
+	return cwd, nil
 }
 
 func legacyProcessIDs(configPath string) []int {
@@ -80,7 +72,7 @@ func legacyProcessIDs(configPath string) []int {
 	if err != nil {
 		return nil
 	}
-	output, err := exec.Command("ps", "-axo", "pid=,uid=,command=").Output()
+	output, err := exec.Command("ps", "-ww", "-axo", "pid=,uid=,command=").Output()
 	if err != nil {
 		return nil
 	}
@@ -88,15 +80,14 @@ func legacyProcessIDs(configPath string) []int {
 	var pids []int
 	for _, raw := range strings.Split(string(output), "\n") {
 		fields := strings.Fields(raw)
-		if len(fields) < 3 || fields[1] != uid {
+		if len(fields) < 3 || fields[1] != uid || !strings.Contains(raw, "mcpc-luna") {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[0])
 		if err != nil || pid == os.Getpid() {
 			continue
 		}
-		line := strings.Join(fields[2:], " ")
-		if lunaCommandMatches(line, normalized) {
+		if processMatches(pid, normalized) {
 			pids = append(pids, pid)
 		}
 	}

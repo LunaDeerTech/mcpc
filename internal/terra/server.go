@@ -42,7 +42,7 @@ import (
 //go:embed assets/install.sh assets/install.ps1
 var embeddedInstallScript embed.FS
 
-const defaultVersion = "0.6.0"
+const defaultVersion = "0.6.1"
 
 type Config struct {
 	ListenAddr       string

@@ -20,9 +20,10 @@ func TestInstallScriptLifecycleOutputAndSafety(t *testing.T) {
 
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
+	xdgConfig := filepath.Join(root, "xdg-config")
 	binDir := filepath.Join(root, "fake-bin")
 	installDir := filepath.Join(home, "Luna $5% \"bin\"")
-	configDir := filepath.Join(home, ".config", "mcpc-luna")
+	configDir := filepath.Join(xdgConfig, "mcpc-luna")
 	artifactPath := filepath.Join(root, "artifact")
 	manifestPath := filepath.Join(root, "SHA256SUMS")
 	serviceLog := filepath.Join(root, "systemctl.log")
@@ -147,6 +148,7 @@ esac
 		cmd := exec.Command("sh", append([]string{installerPath}, args...)...)
 		cmd.Env = append(os.Environ(),
 			"HOME="+home,
+			"XDG_CONFIG_HOME="+xdgConfig,
 			"MCPC_TERRA_URL=https://terra.test",
 			"MCPC_LUNA_INSTALL_DIR="+installDir,
 			"MCPC_LUNA_CONFIG_DIR="+configDir,
@@ -197,7 +199,7 @@ esac
 	}
 
 	writeArtifact("0.5.0")
-	unit, err := os.ReadFile(filepath.Join(home, ".config", "systemd", "user", "mcpc-luna.service"))
+	unit, err := os.ReadFile(filepath.Join(xdgConfig, "systemd", "user", "mcpc-luna.service"))
 	if err != nil || !strings.Contains(string(unit), `Luna $5%% \"bin\"/mcpc-luna" run --config "`) {
 		t.Fatalf("service command does not preserve special paths: %s, %v", unit, err)
 	}
@@ -317,9 +319,10 @@ func TestInstallScriptFallsBackWhenSystemdUserManagerIsUnavailable(t *testing.T)
 	}
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
+	xdgConfig := filepath.Join(root, "xdg-config")
 	binDir := filepath.Join(root, "fake-bin")
 	installDir := filepath.Join(home, ".local", "bin")
-	configDir := filepath.Join(home, ".config", "mcpc-luna")
+	configDir := filepath.Join(xdgConfig, "mcpc-luna")
 	artifactPath := filepath.Join(root, "artifact")
 	manifestPath := filepath.Join(root, "SHA256SUMS")
 	installerPath := filepath.Join(root, "install.sh")
@@ -371,6 +374,7 @@ func TestInstallScriptFallsBackWhenSystemdUserManagerIsUnavailable(t *testing.T)
 		cmd := exec.Command("sh", append([]string{installerPath}, args...)...)
 		cmd.Env = append(os.Environ(),
 			"HOME="+home,
+			"XDG_CONFIG_HOME="+xdgConfig,
 			"MCPC_TERRA_URL=https://terra.test",
 			"MCPC_LUNA_INSTALL_DIR="+installDir,
 			"MCPC_LUNA_CONFIG_DIR="+configDir,

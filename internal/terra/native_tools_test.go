@@ -8,6 +8,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -199,21 +200,21 @@ func TestNativeLunaTools(t *testing.T) {
 		app += ".exe"
 		command = "fixture.exe -test.run=TestNativeLunaWebChild"
 	}
-	if err := os.Link(self, filepath.Join(mountDir, app)); err != nil {
-		src, err := os.Open(self)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer src.Close()
-		dst, err := os.OpenFile(filepath.Join(mountDir, app), os.O_CREATE|os.O_WRONLY, 0700)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, copyErr := io.Copy(dst, src)
-		closeErr := dst.Close()
-		if copyErr != nil || closeErr != nil {
-			t.Fatal(copyErr, closeErr)
-		}
+	// Windows keeps every hard link to a running executable mapped, including
+	// the test runner itself. Give the child its own removable executable.
+	src, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(filepath.Join(mountDir, app), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil || closeErr != nil {
+		t.Fatal(copyErr, closeErr)
 	}
 	proc := asMap(call("start_process", args{"command": command, "env": args{"MCPC_NATIVE_WEB_CHILD": "yes"}}))
 	pid, ok := proc["id"].(string)
@@ -248,6 +249,21 @@ func TestNativeLunaTools(t *testing.T) {
 	}
 	call("close_tunnel", args{"tunnel_id": id})
 	call("stop_process", args{"process_id": pid})
+	port, ok := proc["port"].(float64)
+	if !ok || port < 1 || port > 65535 {
+		t.Fatalf("invalid child port: %v", proc["port"])
+	}
+	childAddress := fmt.Sprintf("127.0.0.1:%d", int(port))
+	waitNative("child closed its listener", func() bool {
+		// A fresh connection checks the listener itself without rebinding a
+		// socket that might still be in TIME_WAIT on Windows.
+		conn, err := net.DialTimeout("tcp4", childAddress, 3*time.Second)
+		if err != nil {
+			return !os.IsTimeout(err)
+		}
+		_ = conn.Close()
+		return false
+	})
 	contains(call("list_computers", nil), mount.ID)
 	status := asMap(call("computer_status", nil))
 	// Exercise real approved capture/input where the native runner supplies

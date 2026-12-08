@@ -38,6 +38,26 @@ unexpected exit. The task name is printed on successful installation. An
 explicit `mcpc-luna.exe stop --config ...` pauses the watchdog; an explicit
 `start` resumes recovery. Logs are beside the configuration.
 
+If the console shows a version followed by **offline**, refresh the device page,
+then check the installed process under the account that installed it:
+
+```powershell
+$config = Join-Path $env:APPDATA 'mcpc-luna\config.json'
+$exe = Join-Path $env:LOCALAPPDATA 'mcpc-luna\bin\mcpc-luna.exe'
+& $exe status --config $config --json | ConvertFrom-Json | Select-Object running,pid,version
+Test-Path -LiteralPath "$config.watch-paused"
+```
+
+For a running process, check `luna.err` beside the configuration for connection
+or authentication errors at the time of the disconnect. A `.watch-paused`
+marker suspends automatic recovery after the process exits. A failed manual
+stop in 0.6.0 could leave this marker behind.
+
+To repair an existing 0.6.0 installation after updating Terra, run the manual
+update command from the device page in a local PowerShell window under the
+original installation account, using its original privilege level. Run it
+without an enrollment token to keep the device identity and configuration.
+
 To start before anyone signs in, append `-StartupMode Boot` to the install
 command and run it from an already elevated PowerShell for the same account.
 This registers a startup trigger using S4U with limited privileges, without

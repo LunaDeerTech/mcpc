@@ -77,6 +77,22 @@ function Test-TaskAccount([string]$Name) {
     if ($Name -eq $identity.User.Value -or $Name -eq $identity.Name) { return $true }
     try { return ([Security.Principal.NTAccount]::new($Name).Translate([Security.Principal.SecurityIdentifier]).Value -eq $identity.User.Value) } catch { return $false }
 }
+function Test-InstalledWatch($Task) {
+    if (!$Task -or !(Test-TaskAccount $Task.Principal.UserId) -or $Task.Actions.Count -ne 1) { return $false }
+    $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action = $Task.Actions[0]
+    if ($action.Execute -ne $powerShell -or $action.Arguments -cnotmatch '^-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "([^"]+)" -Binary "([^"]+)" -Config "([^"]+)"$') { return $false }
+    return ([IO.Path]::GetFullPath($Matches[1]) -eq $watcher -and
+        [IO.Path]::GetFullPath($Matches[2]) -eq $binary -and [IO.Path]::GetFullPath($Matches[3]) -eq $Config)
+}
+function Stop-InstalledWatch($Task) {
+    Stop-ScheduledTask -InputObject $Task
+    $until = [DateTime]::UtcNow.AddSeconds(10)
+    while ((Get-ScheduledTask -TaskPath '\' -TaskName $taskName).State -in 'Running', 'Queued') {
+        if ([DateTime]::UtcNow -ge $until) { throw "Previous watcher for '$taskName' did not stop" }
+        Start-Sleep -Milliseconds 200
+    }
+}
 function Install-LunaWatch {
     # Replace the helper atomically. Existing scheduled actions finish their
     # current run with the original in-memory script.
@@ -94,9 +110,7 @@ function Install-LunaWatch {
             $previousTask.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskBootTrigger'))
     $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $argsLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $watcher + '" -Binary "' + $binary + '" -Config "' + $Config + '"'
-    if ($sameTask -and $previousTask.Actions.Count -eq 1 -and $previousTask.Actions[0].Execute -eq $powerShell -and
-        $previousTask.Actions[0].Arguments -cmatch '^-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "([^"]+)" -Binary "([^"]+)" -Config "([^"]+)"$' -and
-        [IO.Path]::GetFullPath($Matches[1]) -eq $watcher -and [IO.Path]::GetFullPath($Matches[2]) -eq $binary -and [IO.Path]::GetFullPath($Matches[3]) -eq $Config) { return }
+    if ($sameTask -and (Test-InstalledWatch $previousTask)) { return }
     if ($PanelUpdate -and $previousTask) { throw 'The registered startup task changed. Use the manual installer to repair it.' }
     $action = New-ScheduledTaskAction -Execute $powerShell -Argument $argsLine
     if ($StartupMode -eq 'Boot') {
@@ -109,18 +123,9 @@ function Install-LunaWatch {
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval ([TimeSpan]::FromMinutes(1)) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
     if ($previousTask) {
         $watchState.OldXml = Export-ScheduledTask -TaskName $taskName -TaskPath '\'
-        $watchState.Changed = $true
-        Stop-ScheduledTask -InputObject $previousTask
-        # Stop is asynchronous. A still-running interactive watcher could claim
-        # the new binary before its replacement starts under the boot account.
-        $scheduler = New-Object -ComObject 'Schedule.Service'
-        $scheduler.Connect()
-        $registration = $scheduler.GetFolder('\').GetTask($taskName)
-        $until = [DateTime]::UtcNow.AddSeconds(10)
-        while ($registration.GetInstances(0).Count -gt 0) {
-            if ([DateTime]::UtcNow -ge $until) { throw "Previous watcher for '$taskName' did not stop" }
-            Start-Sleep -Milliseconds 200
-        }
+        $currentTask = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
+        if (!(Test-InstalledWatch $currentTask)) { throw "Startup task '$taskName' has an unexpected owner or action. Inspect the task before replacing it." }
+        if ($currentTask.State -in 'Running', 'Queued') { Stop-InstalledWatch $currentTask }
     }
     $watchState.Changed = $true
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Description 'MCPC Luna connection and process recovery' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
@@ -161,6 +166,9 @@ $wasRunning = $false
 $replaced = $false
 $stopped = $false
 $installed = $false
+$pausedBeforeInstall = [IO.File]::Exists("$Config.watch-paused")
+$stopAttempted = $false
+$manualWatchWasActive = $false
 try {
     if (!$PanelUpdate) {
         New-Item -ItemType Directory -Path $stage | Out-Null
@@ -192,28 +200,39 @@ try {
     $versionMatch = [regex]::Match([string]$version, '^mcpc-luna (\S+)$')
     if ($LASTEXITCODE -ne 0 -or !$versionMatch.Success) { throw 'Invalid Luna binary' }
     $expectedVersion = $versionMatch.Groups[1].Value
-    $inspector = if ($PanelUpdate) { $binary } else { $download }
-    $state = & $inspector status --config $Config --json
+    $state = & $download status --config $Config --json
     if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect existing Luna instance' }
     $oldState = $state | ConvertFrom-Json
     $wasRunning = $oldState.running
     if ($PanelUpdate) {
-        if ($expectedVersion -cne $PanelVersion -or !$wasRunning -or ($state | ConvertFrom-Json).pid -ne $PanelPID) {
+        if ($expectedVersion -cne $PanelVersion -or !$wasRunning -or $oldState.pid -ne $PanelPID) {
             throw 'The running installation changed while staging the panel update'
         }
-        # A normal stop on Windows uses taskkill /T, which would also kill
-        # this updater. Acquire the exact original process handle before exit.
-        $process = [Diagnostics.Process]::GetProcessById($PanelPID)
-        try {
-            if (![string]::Equals([IO.Path]::GetFullPath($process.MainModule.FileName), $binary, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected Luna executable' }
-            Write-Host "Stopping verified Luna PID $PanelPID."
-            $process.Kill()
-            $stopped = $true
-            if (!$process.WaitForExit(10000)) { throw 'Unable to stop the previous Luna process' }
-        } finally { $process.Dispose() }
+        $origin = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$PanelPID"
+        if (!$origin.ExecutablePath -or [IO.Path]::GetFullPath($origin.ExecutablePath) -ne $binary) {
+            throw 'Unable to verify the executable that requested the panel update'
+        }
+        # Stop just the authenticated agent, without terminating the installer
+        # child. The candidate CLI rechecks the expected PID and configuration.
+        Write-Host "Stopping verified Luna PID $PanelPID."
+        $stopAttempted = $true
+        & $download stop --config $Config --pid $PanelPID
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to stop the Luna instance that requested the panel update' }
     } else {
+        # Let the scheduler stop its own process tree before asking the CLI to
+        # stop any surviving Luna. A limited installer may not have termination
+        # access to the agent that the same user's scheduled task launched.
+        if ($previousTask) {
+            $currentTask = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
+            if ($currentTask.State -in 'Running', 'Queued') {
+                if (!(Test-InstalledWatch $currentTask)) { throw "Active startup task '$taskName' does not match this installation." }
+                $manualWatchWasActive = $true
+                Stop-InstalledWatch $currentTask
+            }
+        }
+        $stopAttempted = $true
         & $download stop --config $Config
-        if ($LASTEXITCODE -ne 0) { throw 'Unable to stop existing Luna instance' }
+        if ($LASTEXITCODE -ne 0) { throw "Unable to stop existing Luna (PID $($oldState.pid)) for '$Config'. Use the account and privilege level that originally started it, then retry." }
     }
     $stopped = $true
     if (Test-Path -LiteralPath $binary) { Move-Item -LiteralPath $binary -Destination $backup }
@@ -275,13 +294,27 @@ try {
         }
     }
     if ($stopped -and $wasRunning -and (Test-Path -LiteralPath $binary)) {
-        if ($previousTask) {
-            $expectedVersion = $oldState.version
-            Start-InstalledLuna | Out-Null
-        } else {
-            & $binary start --config $Config | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Previous binary restored but restart failed. $failure" }
-        }
+        try {
+            if ($previousTask) {
+                $expectedVersion = $oldState.version
+                Start-InstalledLuna | Out-Null
+            } else {
+                & $binary start --config $Config | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Previous binary restored but restart failed' }
+            }
+        } catch { $recoveryErrors += $_.Exception.Message }
+    }
+    if ($stopAttempted) {
+        if ($pausedBeforeInstall -and ![IO.File]::Exists("$Config.watch-paused")) { [IO.File]::WriteAllText("$Config.watch-paused", '') }
+        elseif (!$pausedBeforeInstall) { [IO.File]::Delete("$Config.watch-paused") }
+    }
+    if ($manualWatchWasActive) {
+        try {
+            $restoredTask = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
+            if ((Test-InstalledWatch $restoredTask) -and $restoredTask.State -notin 'Running', 'Queued') {
+                Start-ScheduledTask -InputObject $restoredTask
+            }
+        } catch { $recoveryErrors += $_.Exception.Message }
     }
     if ($recoveryErrors.Count) { throw "$failure; startup recovery: $($recoveryErrors -join ', ')" }
     throw $failure

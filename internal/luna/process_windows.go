@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -43,14 +42,6 @@ func killProcessGroup(cmd *exec.Cmd) {
 		}
 		state.mu.Unlock()
 	}
-}
-
-func killWindowsTree(process *os.Process) {
-	// taskkill /T includes descendants, unlike os.Process.Kill.
-	killer := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "taskkill.exe"), "/PID", strconv.Itoa(process.Pid), "/T", "/F")
-	killer.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = killer.Run()
-	_ = process.Kill()
 }
 
 var commandJobs sync.Map

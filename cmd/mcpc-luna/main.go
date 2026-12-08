@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/LunaDeerTech/mcpc/internal/luna"
@@ -66,10 +68,25 @@ func start(args []string) error {
 
 func stop(args []string) error {
 	flags, configPath := configFlag("stop")
+	var expectedPID int
+	flags.Func("pid", "require this running Luna process ID", func(value string) error {
+		pid, err := strconv.Atoi(value)
+		if err != nil || pid <= 0 {
+			return errors.New("expected Luna PID must be a positive integer")
+		}
+		expectedPID = pid
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if err := luna.Stop(*configPath); err != nil {
+	var err error
+	if expectedPID > 0 {
+		err = luna.StopPID(*configPath, expectedPID)
+	} else {
+		err = luna.Stop(*configPath)
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Println("Luna stopped")

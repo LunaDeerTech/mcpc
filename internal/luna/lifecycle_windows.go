@@ -2,6 +2,7 @@ package luna
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,8 +29,93 @@ func unlock(file *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &windows.Overlapped{})
 }
 
-func signalTerminate(process *os.Process) error { killWindowsTree(process); return nil }
-func signalKill(process *os.Process) error      { return process.Kill() }
+// Windows has no process-wide SIGTERM for detached GUI or console processes.
+// Pin the kernel object across verification, termination and waiting. A panel
+// updater is a separate process that must survive its parent Luna.
+func stopRunningInstance(status InstanceStatus) error {
+	if !status.Running {
+		// An inaccessible live owner must not be mistaken for an idle config.
+		file, err := os.OpenFile(status.LockPath, os.O_RDWR, 0)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if err := tryLock(file); err != nil {
+			return fmt.Errorf("cannot confirm the configuration is idle: %w", err)
+		}
+		return unlock(file)
+	}
+	const inspect = windows.SYNCHRONIZE | windows.PROCESS_QUERY_LIMITED_INFORMATION
+	handle, err := windows.OpenProcess(inspect|windows.PROCESS_TERMINATE, false, uint32(status.PID))
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		// Termination can race with normal exit. Only consider the process
+		// stopped if Windows confirms that it has exited.
+		readHandle, readErr := windows.OpenProcess(inspect, false, uint32(status.PID))
+		if errors.Is(readErr, windows.ERROR_INVALID_PARAMETER) {
+			return nil
+		}
+		if readErr == nil {
+			defer windows.CloseHandle(readHandle)
+			if exited, _ := waitWindowsProcess(readHandle, 500); exited {
+				return nil
+			}
+		}
+	}
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open Luna process %d for termination under the current account: %w", status.PID, err)
+	}
+	defer windows.CloseHandle(handle)
+	if !windowsProcessMatches(handle, status.ConfigPath) || !windowsProcessOwnedByCaller(handle) {
+		if exited, _ := waitWindowsProcess(handle, 0); exited {
+			return nil
+		}
+		return fmt.Errorf("Luna process %d identity (executable, account or configuration) could not be confirmed", status.PID)
+	}
+	if err := terminateWindowsProcess(handle); err != nil {
+		return fmt.Errorf("stop Luna process %d: %w", status.PID, err)
+	}
+	return nil
+}
+
+func waitWindowsProcess(handle windows.Handle, timeout uint32) (bool, error) {
+	result, err := windows.WaitForSingleObject(handle, timeout)
+	if err != nil {
+		return false, err
+	}
+	switch result {
+	case windows.WAIT_OBJECT_0:
+		return true, nil
+	case uint32(windows.WAIT_TIMEOUT):
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected process wait result %d", result)
+	}
+}
+
+func terminateWindowsProcess(handle windows.Handle) error {
+	if err := windows.TerminateProcess(handle, 1); err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			if exited, waitErr := waitWindowsProcess(handle, 500); waitErr == nil && exited {
+				return nil
+			}
+		}
+		return err
+	}
+	exited, err := waitWindowsProcess(handle, 10_000)
+	if err != nil {
+		return err
+	}
+	if !exited {
+		return errors.New("process is still running after termination")
+	}
+	return nil
+}
 
 func processAlive(pid int) bool {
 	if pid <= 0 {
@@ -44,12 +130,7 @@ func processAlive(pid int) bool {
 	return err == nil && result == uint32(windows.WAIT_TIMEOUT)
 }
 
-func processCommandLine(pid int) string {
-	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-	if err != nil {
-		return ""
-	}
-	defer windows.CloseHandle(handle)
+func processCommandLine(handle windows.Handle) string {
 	// ProcessCommandLineInformation returns a local UNICODE_STRING followed by
 	// its UTF-16 data. This avoids shell parsing and works across architectures.
 	var size uint32
@@ -78,8 +159,7 @@ func lunaCommandMatches(line, configPath string) bool {
 	if err != nil || len(args) < 2 {
 		return false
 	}
-	name := strings.ToLower(filepath.Base(args[0]))
-	if name != "mcpc-luna.exe" && !strings.HasPrefix(name, "mcpc-luna-") {
+	if !windowsLunaExecutable(args[0]) {
 		return false
 	}
 	index := 1
@@ -88,6 +168,7 @@ func lunaCommandMatches(line, configPath string) bool {
 	} else if !strings.HasPrefix(args[index], "-") {
 		return false
 	}
+	matched := false
 	for ; index < len(args); index++ {
 		value := ""
 		if args[index] == "--config" || args[index] == "-config" {
@@ -102,18 +183,59 @@ func lunaCommandMatches(line, configPath string) bool {
 			value = strings.TrimPrefix(args[index], "-config=")
 		}
 		if value != "" {
+			if !filepath.IsAbs(value) || matched {
+				return false
+			}
 			normalized, err := normalizeConfigPath(value)
-			return err == nil && strings.EqualFold(normalized, configPath)
+			if err != nil || !strings.EqualFold(normalized, configPath) {
+				return false
+			}
+			matched = true
 		}
 	}
-	return false
+	return matched
+}
+
+func windowsLunaExecutable(path string) bool {
+	name := strings.ToLower(filepath.Base(path))
+	return name == "mcpc-luna.exe" || strings.HasPrefix(name, "mcpc-luna-") && strings.HasSuffix(name, ".exe")
+}
+
+func windowsProcessMatches(handle windows.Handle, configPath string) bool {
+	executable := make([]uint16, 32768)
+	size := uint32(len(executable))
+	if err := windows.QueryFullProcessImageName(handle, 0, &executable[0], &size); err != nil || !windowsLunaExecutable(windows.UTF16ToString(executable[:size])) {
+		return false
+	}
+	return lunaCommandMatches(processCommandLine(handle), configPath)
+}
+
+// Read-only status can inspect another account when Windows grants query
+// access. Stopping a process additionally requires the same account.
+func windowsProcessOwnedByCaller(handle windows.Handle) bool {
+	var token windows.Token
+	if err := windows.OpenProcessToken(handle, windows.TOKEN_QUERY, &token); err != nil {
+		return false
+	}
+	defer token.Close()
+	owner, err := token.GetTokenUser()
+	if err != nil {
+		return false
+	}
+	current, err := windows.GetCurrentProcessToken().GetTokenUser()
+	return err == nil && owner.User.Sid.Equals(current.User.Sid)
 }
 
 func processMatches(pid int, configPath string) bool {
 	if pid == os.Getpid() {
 		return true
 	}
-	return lunaCommandMatches(processCommandLine(pid), configPath)
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(handle)
+	return windowsProcessMatches(handle, configPath)
 }
 
 func legacyProcessIDs(configPath string) []int {

@@ -281,8 +281,29 @@ if ($mode -eq 'Boot') {
 		t.Fatalf("bad download interrupted Luna: %#v, %v", status, err)
 	}
 
-	// Replace the public release and dispatch through the same endpoint used
-	// by the panel; no local installer command is issued for this upgrade.
+	// Repair the released client with the manual installer first. Panel
+	// updates are performed by the script embedded in the running client,
+	// so the next update must also exercise the newly installed updater.
+	const repairedVersion = "0.90.1"
+	publish(repairedVersion)
+	if output, err := run(""); err != nil {
+		t.Fatalf("manual upgrade from %s: %v\n%s", oldVersion, err, output)
+	}
+	waitForRepair := time.Now().Add(20 * time.Second)
+	for {
+		if hello, online := server.broker.Status(enrollment.Luna.ID); online && hello.Version == repairedVersion {
+			break
+		}
+		if time.Now().After(waitForRepair) {
+			t.Fatal("manually upgraded device did not reconnect with the repaired version")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	repaired, err := luna.Status(config, "")
+	if err != nil || !repaired.Running || repaired.Version != repairedVersion {
+		t.Fatalf("manual repair did not leave Luna running: %+v, %v", repaired, err)
+	}
+	assertWindowsLunaStaysOnline(t, server, enrollment.Luna.ID, config, repaired.PID)
 	publish(targetVersion)
 	cookie, csrf := settingsSession(t, server)
 	update := func(method string, wantStatus int) lunaUpdateView {
@@ -308,7 +329,7 @@ if ($mode -eq 'Boot') {
 		}
 		return view
 	}
-	if view := update(http.MethodGet, http.StatusOK); !view.CanUpdate || view.CurrentVersion != oldVersion || view.TargetVersion != targetVersion {
+	if view := update(http.MethodGet, http.StatusOK); !view.CanUpdate || view.CurrentVersion != repairedVersion || view.TargetVersion != targetVersion {
 		t.Fatalf("panel readiness: %+v", view)
 	}
 	if view := update(http.MethodPost, http.StatusAccepted); view.State != "updating" {
@@ -335,7 +356,7 @@ if ($mode -eq 'Boot') {
 		t.Fatal("updated agent did not authenticate as the original device")
 	}
 	newStatus, err := luna.Status(config, oldVersion)
-	if err != nil || !newStatus.Running || newStatus.Version != targetVersion || newStatus.PID == status.PID {
+	if err != nil || !newStatus.Running || newStatus.Version != targetVersion || newStatus.PID == repaired.PID {
 		t.Fatalf("panel did not replace the running process: %+v, %v", newStatus, err)
 	}
 	after, err := luna.Load(config, targetVersion)
@@ -343,10 +364,15 @@ if ($mode -eq 'Boot') {
 		t.Fatal("panel update failed to preserve device credentials")
 	}
 
+	assertWindowsLunaStaysOnline(t, server, enrollment.Luna.ID, config, newStatus.PID)
+}
+
+func assertWindowsLunaStaysOnline(t *testing.T, server *Server, deviceID, config string, expectedPID int) {
+	t.Helper()
 	// A first hello can succeed even if the replacement process or its connection
 	// dies shortly after the installer returns. Observe live heartbeats beyond
 	// the broker's 40-second inactivity timeout.
-	device, err := server.store.GetLuna(enrollment.Luna.ID)
+	device, err := server.store.GetLuna(deviceID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,10 +380,10 @@ if ($mode -eq 'Boot') {
 	heartbeats := 0
 	for until := time.Now().Add(50 * time.Second); time.Now().Before(until); {
 		time.Sleep(time.Second)
-		if !server.broker.Online(enrollment.Luna.ID) {
+		if !server.broker.Online(deviceID) {
 			t.Fatal("replacement Luna went offline after the installer returned")
 		}
-		device, err = server.store.GetLuna(enrollment.Luna.ID)
+		device, err = server.store.GetLuna(deviceID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,8 +393,8 @@ if ($mode -eq 'Boot') {
 		}
 	}
 	stable, err := luna.Status(config, "")
-	if err != nil || !stable.Running || stable.PID != newStatus.PID || heartbeats < 3 {
-		t.Fatalf("post-update stability: pid=%d want=%d running=%t heartbeats=%d err=%v", stable.PID, newStatus.PID, stable.Running, heartbeats, err)
+	if err != nil || !stable.Running || stable.PID != expectedPID || heartbeats < 3 {
+		t.Fatalf("post-update stability: pid=%d want=%d running=%t heartbeats=%d err=%v", stable.PID, expectedPID, stable.Running, heartbeats, err)
 	}
 	t.Logf("replacement PID %d remained online for 50s with %d heartbeats", stable.PID, heartbeats)
 }

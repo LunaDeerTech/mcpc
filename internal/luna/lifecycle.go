@@ -192,6 +192,7 @@ func Status(configPath, currentVersion string) (InstanceStatus, error) {
 		return status, fmt.Errorf("read Luna state: %w", err)
 	}
 	status.InstanceState = state
+	status.ConfigPath = normalized
 	status.LockPath, status.StatePath = lockPath, statePath
 	if state.PID > 0 && processAlive(state.PID) {
 		if processMatches(state.PID, normalized) {
@@ -212,9 +213,8 @@ func Status(configPath, currentVersion string) (InstanceStatus, error) {
 		}
 		return status, nil
 	}
-	// A process can disappear without running its cleanup path. Do not leave a
-	// stale status record that would confuse the installer or a human operator.
-	_ = os.Remove(statePath)
+	// A new owner can replace the state at any time. Ignore stale metadata
+	// here and let the next owner overwrite it under the configuration lock.
 	status.InstanceState = InstanceState{ConfigPath: normalized, Version: currentVersion}
 	if legacy := legacyProcessIDs(normalized); len(legacy) > 0 {
 		status.Running = true
@@ -224,84 +224,77 @@ func Status(configPath, currentVersion string) (InstanceStatus, error) {
 	return status, nil
 }
 
-func stopInstance(configPath string) error {
+// Stop stops the instance for this configuration.
+func Stop(configPath string) error {
+	return stopInstance(configPath, 0)
+}
+
+// StopPID stops the instance only if it still has the expected PID.
+func StopPID(configPath string, pid int) error {
+	if pid <= 0 {
+		return errors.New("expected Luna PID must be positive")
+	}
+	return stopInstance(configPath, pid)
+}
+
+func stopInstance(configPath string, expectedPID int) error {
 	status, err := Status(configPath, "")
 	if err != nil {
 		return err
 	}
-	if !status.Running {
-		return nil
+	if expectedPID > 0 && (!status.Running || status.PID != expectedPID) {
+		return fmt.Errorf("expected Luna process %d is not the running instance for this configuration", expectedPID)
 	}
-	process, err := os.FindProcess(status.PID)
+	if status.Running && status.PID == os.Getpid() {
+		return errors.New("cannot stop the current Luna process from itself")
+	}
+	addedPause, err := changeLoginWatchPause(status.ConfigPath, true)
 	if err != nil {
 		return err
 	}
-	defer process.Release()
-	if status.PID == os.Getpid() {
-		return errors.New("cannot stop the current Luna process from itself")
+	if err = stopRunningInstance(status); err != nil && addedPause {
+		_, rollbackErr := changeLoginWatchPause(status.ConfigPath, false)
+		return errors.Join(err, rollbackErr)
 	}
-	if !processMatches(status.PID, status.ConfigPath) {
-		return fmt.Errorf("Luna process %d no longer matches its configuration", status.PID)
-	}
-	if err := signalTerminate(process); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return fmt.Errorf("stop Luna process %d: %w", status.PID, err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if !processAlive(status.PID) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	// Recheck the command line immediately before escalation so a reused PID
-	// can never receive a signal intended for Luna.
-	if !processMatches(status.PID, status.ConfigPath) {
-		return fmt.Errorf("Luna process %d did not stop and no longer matches its configuration", status.PID)
-	}
-	if err := signalKill(process); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return fmt.Errorf("force-stop Luna process %d: %w", status.PID, err)
-	}
-	for time.Now().Before(deadline.Add(2 * time.Second)) {
-		if !processAlive(status.PID) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("Luna process %d did not exit after termination", status.PID)
-}
-
-// Stop asks the configured Luna process to exit and escalates only after the
-// same PID and configuration have been revalidated.
-func Stop(configPath string) error {
-	if err := setLoginWatchPaused(configPath, true); err != nil {
-		return err
-	}
-	return stopInstance(configPath)
+	return err
 }
 
 // An explicit stop pauses the Windows installation watchdog until a user
 // explicitly starts Luna again. An unexpected process exit leaves no marker.
 func setLoginWatchPaused(configPath string, paused bool) error {
+	_, err := changeLoginWatchPause(configPath, paused)
+	return err
+}
+
+// Report whether this call created the pause so a failed stop can undo it.
+func changeLoginWatchPause(configPath string, paused bool) (bool, error) {
 	if runtime.GOOS != "windows" {
-		return nil
+		return false, nil
 	}
 	config, err := normalizeConfigPath(configPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := os.Stat(config + ".watch.ps1"); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	} else if err != nil {
-		return err
+		return false, err
 	}
 	marker := config + ".watch-paused"
 	if paused {
-		return os.WriteFile(marker, nil, 0600)
+		f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, f.Close()
 	}
 	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 func Start(configPath, version, executable string) (int, error) {

@@ -5,6 +5,7 @@ import {
   FilePenLine,
   Terminal,
   Globe,
+  Network,
   Monitor,
   AlertTriangle,
 } from "lucide-vue-next";
@@ -101,6 +102,11 @@ const labels: Record<
     description: "访问 Luna 托管进程提供的本地 HTTP 服务",
     icon: Globe,
   },
+  "tunnels.manage": {
+    label: "管理公开隧道",
+    description: "为托管进程创建或关闭临时公网链接，持有链接的人可以访问该服务",
+    icon: Network,
+  },
 };
 async function check() {
   checking.value = true;
@@ -159,7 +165,7 @@ onMounted(check);
             <component :is="labels[scope]?.icon || AlertTriangle" :size="20" />
             <div>
               <strong>{{ labels[scope]?.label || scope }}</strong>
-              <p>{{ labels[scope]?.description }}</p>
+              <p v-if="labels[scope]">{{ labels[scope].description }}</p>
             </div>
           </div>
         </section>
@@ -244,3 +250,18 @@ onMounted(check);
     </section>
   </main>
 </template>
+
+<style scoped>
+.scope-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.consent-panel > .modal-note {
+  margin-block: 12px 20px;
+}
+@media (max-width: 767px) {
+  #oauth-password {
+    font-size: 16px;
+  }
+}
+</style>

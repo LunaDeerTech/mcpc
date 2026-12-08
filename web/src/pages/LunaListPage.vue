@@ -155,9 +155,18 @@ async function submit() {
               <td class="status-cell">
                 <StatusBadge v-bind="lunaStatus(luna)" />
               </td>
-              <td class="time-cell">{{ dateTime(luna.last_seen) }}</td>
+              <td class="time-cell">
+                <span v-if="luna.last_seen" class="luna-date-label"
+                  >最近连接 </span
+                ><time :datetime="luna.last_seen">{{
+                  dateTime(luna.last_seen)
+                }}</time>
+              </td>
               <td class="action-cell">
-                <RouterLink class="text-link row-link" :to="`/lunas/${luna.id}`"
+                <RouterLink
+                  class="text-link row-link"
+                  :aria-label="`查看 Luna ${luna.name} 的详情`"
+                  :to="`/lunas/${luna.id}`"
                   >详情<ChevronRight :size="15"
                 /></RouterLink>
               </td>
@@ -231,3 +240,14 @@ async function submit() {
     />
   </div>
 </template>
+
+<style scoped>
+.luna-date-label {
+  display: none;
+}
+@media (max-width: 767px) {
+  .luna-date-label {
+    display: inline;
+  }
+}
+</style>

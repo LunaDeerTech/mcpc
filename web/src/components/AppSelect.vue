@@ -33,3 +33,13 @@ defineEmits<{ "update:modelValue": [value: string] }>();
     </select></label
   >
 </template>
+
+<style scoped>
+.inline-field {
+  max-width: 100%;
+}
+
+select {
+  text-overflow: ellipsis;
+}
+</style>

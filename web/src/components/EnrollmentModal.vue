@@ -76,17 +76,12 @@ function close() {
           <code tabindex="0">{{ command }}</code>
         </div>
         <ol v-if="command" class="install-steps">
-          <li>
-            在目标电脑的{{
-              target === "windows" ? " PowerShell " : "终端"
-            }}运行安装命令。
+          <li v-if="target === 'windows'">
+            在目标电脑上，以日常登录账户打开 PowerShell 并运行安装命令。Luna 默认在此账户登录时自动启动。
           </li>
+          <li v-else>在目标电脑的终端运行安装命令。</li>
           <li>运行完成后查看设备状态，确认 Luna 已在线。</li>
         </ol>
-        <p v-if="command && target === 'windows'" class="muted">
-          请在当前登录用户的 PowerShell 中运行。Luna
-          会在后台运行；重新登录后需手动启动。
-        </p>
       </CommandPlatformPicker>
       <RouterLink class="text-link" :to="`/lunas/${lunaId}`" target="_blank"
         >在新标签页查看设备状态</RouterLink

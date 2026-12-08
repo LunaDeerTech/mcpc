@@ -604,7 +604,7 @@ async function destroyTunnel() {
           <h2>
             挂载目录 <span class="muted">· {{ data.mounts.length }}</span>
           </h2>
-          <button class="button primary" @click="openAdd">
+          <button v-if="data.mounts.length" class="button primary" @click="openAdd">
             <Plus :size="17" />添加挂载
           </button>
         </header>
@@ -732,10 +732,14 @@ async function destroyTunnel() {
                     <StatusBadge v-bind="tunnelStatus(tunnel)" />
                   </td>
                   <td class="tunnel-target-cell">
+                    <span class="tunnel-field-label">目标进程</span>
                     <code>{{ tunnel.process_id }}</code
                     ><br /><small>127.0.0.1:{{ tunnel.port }}</small>
                   </td>
-                  <td class="time-cell">{{ dateTime(tunnel.expires_at) }}</td>
+                  <td class="time-cell">
+                    <span class="tunnel-field-label">到期时间</span>
+                    <time :datetime="tunnel.expires_at">{{ dateTime(tunnel.expires_at) }}</time>
+                  </td>
                   <td class="action-cell">
                     <div class="row-actions">
                       <button
@@ -1235,3 +1239,35 @@ async function destroyTunnel() {
     >
   </div>
 </template>
+
+<style scoped>
+.tunnel-field-label {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .mounts-table tr {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .mounts-table .status-cell,
+  .mounts-table .permissions-cell {
+    align-self: start;
+  }
+
+  .tunnels-table tr {
+    grid-template-areas: "name name" "target target" "time time" "status action";
+  }
+
+  .tunnels-table .status-cell {
+    align-self: center;
+    justify-self: start;
+  }
+
+  .tunnel-field-label {
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+  }
+}
+</style>

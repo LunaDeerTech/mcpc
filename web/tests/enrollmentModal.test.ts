@@ -59,7 +59,7 @@ describe("enrollment platform selection", () => {
     await wrapper.get('[aria-label="复制命令"]').trigger("click");
     expect(writeText).toHaveBeenCalledWith(windowsCommand);
     expect(wrapper.get(".install-steps").text()).toContain("PowerShell");
-    expect(wrapper.text()).toContain("重新登录后需手动启动");
+    expect(wrapper.get(".install-steps").text()).toContain("此账户登录时自动启动");
   });
 
   it("starts with PowerShell for a known Windows device", () => {

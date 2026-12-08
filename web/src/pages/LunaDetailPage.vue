@@ -215,12 +215,7 @@ async function action(kind: "rotate" | "revoke") {
         <dl>
           <div>
             <dt>平台</dt>
-            <dd>
-              {{ platform(luna)
-              }}<small>{{
-                [luna.os, luna.arch].filter(Boolean).join(" / ") || "尚未上报"
-              }}</small>
-            </dd>
+            <dd>{{ platform(luna) }}</dd>
           </div>
           <div>
             <dt>客户端版本</dt>

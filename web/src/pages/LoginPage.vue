@@ -1,19 +1,25 @@
 <script setup lang="ts">
 import { ArrowRight, LockKeyhole, Eye, EyeOff } from "lucide-vue-next";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { APIError, login } from "../api";
 import BrandMark from "../components/BrandMark.vue";
 const password = ref(""),
   visible = ref(false),
   loading = ref(false),
-  error = ref("");
+  failureStatus = ref<number | null>(null);
+const error = computed(() => {
+  if (failureStatus.value === null) return "";
+  if (failureStatus.value === 401) return "密码不正确，请重试。";
+  if (failureStatus.value === 429) return "尝试次数过多，请稍后再试。";
+  return "无法连接 Terra，请检查网络后重试。";
+});
 const route = useRoute(),
   router = useRouter();
 async function submit() {
   if (!password.value || loading.value) return;
   loading.value = true;
-  error.value = "";
+  failureStatus.value = null;
   try {
     await login(password.value);
     const next =
@@ -24,12 +30,7 @@ async function submit() {
         : "/";
     await router.replace(next);
   } catch (cause) {
-    error.value =
-      cause instanceof APIError && cause.status === 401
-        ? "密码不正确，请重试。"
-        : cause instanceof APIError && cause.status === 429
-          ? "尝试次数过多，请稍后再试。"
-          : "无法连接 Terra，请检查网络后重试。";
+    failureStatus.value = cause instanceof APIError ? cause.status : 0;
   } finally {
     loading.value = false;
   }
@@ -52,8 +53,9 @@ async function submit() {
               autocomplete="current-password"
               placeholder="输入密码"
               :disabled="loading"
-              :aria-invalid="Boolean(error)"
-              aria-describedby="login-error"
+              :aria-invalid="failureStatus === 401 || undefined"
+              :aria-describedby="error ? 'login-error' : undefined"
+              @input="failureStatus = null"
               autofocus
             /><button
               class="icon-button"
@@ -66,17 +68,16 @@ async function submit() {
               <EyeOff v-if="visible" :size="18" /><Eye v-else :size="18" />
             </button>
           </div>
+          <p v-if="error" id="login-error" class="form-error" role="alert">
+            {{ error }}
+          </p>
         </div>
-        <p id="login-error" class="access-status form-error" role="alert">
-          {{ error }}
-        </p>
         <button class="button primary large" :disabled="loading || !password">
           <span v-if="loading" class="spinner" />{{
             loading ? "正在验证…" : "进入管理台"
           }}<ArrowRight v-if="!loading" :size="18" />
         </button>
       </form>
-      <p class="login-footnote">使用 Terra 管理员密码登录</p>
     </section>
   </main>
 </template>

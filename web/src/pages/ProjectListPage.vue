@@ -74,7 +74,7 @@ async function submit() {
       @retry="refresh()"
     />
     <section v-if="projects" class="panel">
-      <div v-if="projects.length" class="list-toolbar">
+      <div v-if="projects.length" class="list-toolbar project-toolbar">
         <label class="search-field"
           ><Search :size="17" /><span class="sr-only">搜索项目名称或 ID</span
           ><input v-model="search" placeholder="搜索项目名称或 ID" /></label
@@ -120,10 +120,16 @@ async function submit() {
                     : "待添加挂载"
                 }}</span>
               </td>
-              <td class="time-cell">{{ dateOnly(project.created_at) }}</td>
+              <td class="time-cell">
+                <span class="project-date-label">创建于 </span
+                ><time :datetime="project.created_at">{{
+                  dateOnly(project.created_at)
+                }}</time>
+              </td>
               <td class="action-cell">
                 <RouterLink
                   class="text-link row-link"
+                  :aria-label="`查看项目 ${project.name} 的详情`"
                   :to="`/projects/${project.id}`"
                   >详情<ChevronRight :size="15"
                 /></RouterLink>
@@ -180,3 +186,31 @@ async function submit() {
     >
   </div>
 </template>
+
+<style scoped>
+.project-date-label {
+  display: none;
+}
+@media (max-width: 767px) {
+  .project-toolbar {
+    flex-wrap: nowrap;
+  }
+  .project-toolbar .search-field {
+    flex-basis: auto;
+  }
+  .projects-table tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "name name" "count action" "time action";
+    row-gap: 4px;
+  }
+  .projects-table .name-cell {
+    padding-bottom: 8px;
+  }
+  .projects-table .resource-icon {
+    display: none;
+  }
+  .project-date-label {
+    display: inline;
+  }
+}
+</style>

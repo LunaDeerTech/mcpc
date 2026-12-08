@@ -12,15 +12,10 @@ const props = withDefaults(
 );
 const emit = defineEmits<{ close: [] }>();
 const dialog = ref<HTMLDialogElement>();
+const body = ref<HTMLDivElement>();
 let previous: HTMLElement | null = null;
 function close() {
   if (!props.busy) emit("close");
-}
-function lock() {
-  document.documentElement.classList.toggle(
-    "modal-open",
-    Boolean(document.querySelector("dialog[open]")),
-  );
 }
 watch(
   () => props.open,
@@ -29,7 +24,7 @@ watch(
     if (open) {
       previous = document.activeElement as HTMLElement;
       dialog.value?.showModal();
-      lock();
+      if (body.value) body.value.scrollTop = 0;
       await nextTick();
       (
         dialog.value?.querySelector<HTMLElement>(
@@ -38,7 +33,6 @@ watch(
       )?.focus();
     } else {
       dialog.value?.close();
-      lock();
       if (previous?.isConnected) previous.focus();
     }
   },
@@ -74,7 +68,6 @@ function trap(e: KeyboardEvent) {
 }
 onBeforeUnmount(() => {
   dialog.value?.close();
-  lock();
 });
 </script>
 <template>
@@ -104,7 +97,7 @@ onBeforeUnmount(() => {
       "
     >
       <header class="modal-header">
-        <h2>{{ title }}</h2>
+        <h2 :title="title">{{ title }}</h2>
         <button
           class="icon-button"
           :disabled="busy"
@@ -115,9 +108,20 @@ onBeforeUnmount(() => {
           <X :size="19" />
         </button>
       </header>
-      <div class="modal-body"><slot /></div>
+      <div ref="body" class="modal-body"><slot /></div>
       <footer v-if="$slots.footer" class="modal-footer">
         <slot name="footer" />
       </footer></dialog
   ></Teleport>
 </template>
+
+<style scoped>
+@media (max-width: 600px), (max-height: 650px) {
+  .modal-header h2 {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+}
+</style>

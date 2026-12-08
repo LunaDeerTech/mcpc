@@ -129,14 +129,14 @@ function projectLabel(event: AuditEvent) {
         <span class="result-count">{{ audit.total }} 条记录</span>
       </div>
 
-      <div v-if="audit.items.length" class="table-wrap">
+      <div v-if="audit.items.length" class="table-wrap audit-results">
         <table class="data-table responsive-table audit-table">
           <thead>
             <tr>
               <th>时间</th>
               <th>项目</th>
               <th>调用</th>
-              <th>分类</th>
+              <th class="audit-category-column">分类</th>
               <th>结果</th>
               <th>耗时</th>
               <th>输入 / 输出</th>
@@ -151,7 +151,9 @@ function projectLabel(event: AuditEvent) {
                 }}</time>
               </td>
               <td class="name-cell audit-project-cell">
-                <strong class="table-primary">{{ projectLabel(event) }}</strong>
+                <strong class="table-primary" :title="projectLabel(event)">{{
+                  projectLabel(event)
+                }}</strong>
                 <ValueField
                   v-if="event.project_id"
                   :value="event.project_id"
@@ -168,6 +170,9 @@ function projectLabel(event: AuditEvent) {
                   class="table-secondary"
                   >{{ event.grant_type || event.tool }}</small
                 >
+                <span class="count-chip audit-inline-category">{{
+                  auditCategory(event.category)
+                }}</span>
               </td>
               <td class="audit-category-cell">
                 <span class="count-chip">{{
@@ -187,11 +192,13 @@ function projectLabel(event: AuditEvent) {
                 {{ duration(event.duration_ms) }}
               </td>
               <td class="audit-io-cell">
-                <strong
-                  >{{ fileSize(event.input_bytes) }} /
-                  {{ fileSize(event.output_bytes) }}</strong
+                <strong class="audit-bytes">
+                  <span>{{ fileSize(event.input_bytes) }}</span> /
+                  <span>{{ fileSize(event.output_bytes) }}</span>
+                </strong>
+                <small class="table-secondary audit-io-label"
+                  >输入 / 输出</small
                 >
-                <small class="table-secondary">输入 / 输出</small>
               </td>
               <td class="action-cell audit-action-cell">
                 <button
@@ -365,7 +372,8 @@ function projectLabel(event: AuditEvent) {
             </div>
           </section>
           <p v-if="selected.endpoint" class="modal-note">
-            OAuth 仅保存请求大小和哈希摘要；不会保存令牌、授权码、密码、PKCE verifier 或原始内容。
+            OAuth 仅保存请求大小和哈希摘要；不会保存令牌、授权码、密码、PKCE
+            verifier 或原始内容。
           </p>
           <p v-else class="modal-note">
             审计仅保存输入输出的大小和哈希摘要，不保存原始内容。
@@ -386,3 +394,72 @@ function projectLabel(event: AuditEvent) {
     </AppModal>
   </div>
 </template>
+
+<style scoped>
+.audit-results {
+  container-type: inline-size;
+}
+.audit-project-cell > .table-primary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.audit-table .audit-bytes {
+  white-space: normal;
+}
+.audit-bytes span,
+.audit-action-cell .row-link {
+  white-space: nowrap;
+}
+.audit-table th:last-child {
+  width: 5.5rem;
+}
+.audit-inline-category,
+.audit-io-cell .audit-io-label {
+  display: none;
+}
+
+/* On tablet and compact desktop panels, group the category with the method. */
+@media (min-width: 768px) {
+  @container (max-width: 60rem) {
+    .audit-category-column,
+    .audit-category-cell {
+      display: none;
+    }
+    .audit-inline-category {
+      display: inline-flex;
+      margin-top: 4px;
+    }
+    .audit-table th:nth-child(2) {
+      width: 25%;
+    }
+  }
+}
+
+@media (max-width: 767px) {
+  .audit-toolbar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .audit-toolbar .inline-field {
+    width: 100%;
+    min-width: 0;
+  }
+  .audit-toolbar .result-count {
+    grid-column: 1 / -1;
+  }
+  .audit-table tr {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    grid-template-areas:
+      "time status"
+      "project project"
+      "call call"
+      "category duration"
+      "io action";
+  }
+  .audit-io-cell .audit-io-label {
+    display: block;
+  }
+}
+</style>

@@ -177,4 +177,22 @@ async function save() {
   color: var(--muted);
   font-size: 13px;
 }
+@media (max-width: 420px) {
+  .settings-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .settings-unsaved {
+    grid-column: 1 / -1;
+  }
+  .settings-actions .button {
+    min-height: 44px;
+  }
+}
+@media (max-width: 767px) {
+  .oauth-settings textarea {
+    font-size: 16px;
+  }
+}
 </style>

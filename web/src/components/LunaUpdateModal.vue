@@ -252,8 +252,8 @@ watch(
 
 <style scoped>
 .update-versions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
   gap: 16px 40px;
   margin: 0;
 }
@@ -262,6 +262,7 @@ watch(
   font-size: 13px;
 }
 .update-versions dd {
+  overflow-wrap: anywhere;
   font-weight: 600;
   margin: 4px 0 0;
 }

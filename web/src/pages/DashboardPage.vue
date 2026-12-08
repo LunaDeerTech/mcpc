@@ -10,6 +10,7 @@ import { computed } from "vue";
 import { loadOverview } from "../api";
 import { usePageData } from "../composables/pageData";
 import { lunaStatus, dateTime, platform, timestamp } from "../format";
+import MetricCard from "../components/MetricCard.vue";
 import PageHeader from "../components/PageHeader.vue";
 import RefreshButton from "../components/RefreshButton.vue";
 import LoadState from "../components/LoadState.vue";
@@ -41,44 +42,10 @@ const recent = computed(() =>
     />
     <template v-if="overview"
       ><section class="stats-grid">
-        <RouterLink class="stat-card" to="/lunas"
-          ><Monitor :size="20" />
-          <div>
-            <span>Luna 总数</span
-            ><strong>{{ overview.metrics.luna_count }}</strong
-            ><small>{{ overview.metrics.online_luna_count }} 台在线</small>
-          </div></RouterLink
-        >
-        <RouterLink class="stat-card" to="/lunas?status=online"
-          ><Wifi :size="20" />
-          <div>
-            <span>在线 Luna</span
-            ><strong>{{ overview.metrics.online_luna_count }}</strong
-            ><small
-              >{{
-                overview.recent_lunas.filter((l) => !l.online && !l.revoked)
-                  .length
-              }}
-              台未在线</small
-            >
-          </div></RouterLink
-        >
-        <RouterLink class="stat-card" to="/projects"
-          ><FolderKanban :size="20" />
-          <div>
-            <span>项目</span
-            ><strong>{{ overview.metrics.project_count }}</strong
-            ><small>独立 MCP 端点</small>
-          </div></RouterLink
-        >
-        <article class="stat-card">
-          <Network :size="20" />
-          <div>
-            <span>挂载目录</span
-            ><strong>{{ overview.metrics.mount_count }}</strong
-            ><small>已关联的目录</small>
-          </div>
-        </article>
+        <MetricCard label="Luna 总数" :value="overview.metrics.luna_count" :icon="Monitor" to="/lunas" />
+        <MetricCard label="在线 Luna" :value="overview.metrics.online_luna_count" :icon="Wifi" tone="online" to="/lunas?status=online" />
+        <MetricCard label="项目" :value="overview.metrics.project_count" :icon="FolderKanban" tone="project" to="/projects" />
+        <MetricCard label="挂载目录" :value="overview.metrics.mount_count" :icon="Network" tone="neutral" />
       </section>
       <div class="dashboard-grid">
         <section class="panel">
@@ -94,15 +61,16 @@ const recent = computed(() =>
               :to="`/lunas/${luna.id}`"
               ><span class="resource-icon"><Monitor :size="18" /></span>
               <div class="resource-main">
-                <strong>{{ luna.name }}</strong
-                ><small>{{ platform(luna) }}</small>
+                <strong :title="luna.name">{{ luna.name }}</strong>
+                <small class="device-meta">
+                  <span>{{ platform(luna) }}</span>
+                  <time :datetime="luna.last_seen">{{
+                    dateTime(luna.last_seen)
+                  }}</time>
+                </small>
               </div>
-              <div class="overview-status">
-                <StatusBadge v-bind="lunaStatus(luna)" /><small>{{
-                  dateTime(luna.last_seen)
-                }}</small>
-              </div></RouterLink
-            >
+              <StatusBadge v-bind="lunaStatus(luna)"
+            /></RouterLink>
           </div>
           <EmptyState
             v-else
@@ -128,14 +96,14 @@ const recent = computed(() =>
                 ><FolderKanban :size="18"
               /></span>
               <div class="resource-main">
-                <strong>{{ project.name }}</strong
+                <strong :title="project.name">{{ project.name }}</strong
                 ><small>{{
                   project.mount_count
                     ? `${project.mount_count} 个挂载目录`
                     : "待添加挂载"
                 }}</small>
               </div>
-              <ChevronRight :size="16" class="muted"
+              <ChevronRight :size="16" class="muted" aria-hidden="true"
             /></RouterLink>
           </div>
           <EmptyState
@@ -155,3 +123,12 @@ const recent = computed(() =>
     >
   </div>
 </template>
+
+<style scoped>
+.resource-main .device-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  overflow-wrap: anywhere;
+}
+</style>

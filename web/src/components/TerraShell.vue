@@ -10,7 +10,7 @@ import {
   RefreshCw,
   Settings,
 } from "lucide-vue-next";
-import { onMounted, onBeforeUnmount, ref } from "vue";
+import { nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { APIError, connection, restoreSession, logout } from "../api";
 import BrandMark from "./BrandMark.vue";
@@ -18,8 +18,9 @@ const ready = ref(false),
   failure = ref(""),
   failureAction = ref<"restore" | "logout">("restore"),
   busy = ref(false),
+  navOpen = ref(false),
   drawer = ref<HTMLDialogElement>(),
-  menuButton = ref<HTMLButtonElement>();
+  failureBanner = ref<HTMLElement>();
 const route = useRoute(),
   router = useRouter();
 const items = [
@@ -42,7 +43,7 @@ async function restore() {
   } catch (cause) {
     if (cause instanceof APIError && cause.status === 401)
       await router.replace({ path: "/login", query: { next: route.fullPath } });
-    else failure.value = "无法连接 Terra，请检查连接后重试。";
+    else await showFailure("无法连接 Terra，请检查连接后重试。");
   } finally {
     busy.value = false;
   }
@@ -55,23 +56,31 @@ async function signOut() {
     await logout();
     await router.replace("/login");
   } catch {
-    failure.value = "退出失败，请重试。";
+    await showFailure("退出失败，请重试。");
   } finally {
     busy.value = false;
   }
 }
+async function showFailure(message: string) {
+  if (drawer.value?.open) closeNav();
+  failure.value = message;
+  await nextTick();
+  failureBanner.value?.focus();
+}
 function openNav() {
   drawer.value?.showModal();
-  document.documentElement.classList.add("modal-open");
+  navOpen.value = true;
 }
 function closeNav() {
   drawer.value?.close();
-  document.documentElement.classList.remove("modal-open");
-  menuButton.value?.focus();
+  navOpen.value = false;
 }
 function resized() {
   if (window.innerWidth >= 1024 && drawer.value?.open) closeNav();
 }
+watch(() => route.path, () => {
+  if (drawer.value?.open) closeNav();
+});
 function trap(e: KeyboardEvent) {
   if (e.key !== "Tab" || !drawer.value) return;
   const nodes = Array.from(
@@ -94,16 +103,16 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("resize", resized);
   drawer.value?.close();
-  document.documentElement.classList.remove("modal-open");
 });
 </script>
 <template>
   <div class="terra-layout">
     <header class="mobile-topbar">
       <button
-        ref="menuButton"
         class="icon-button"
         aria-label="打开导航"
+        aria-controls="mobile-navigation"
+        :aria-expanded="navOpen"
         @click="openNav"
       >
         <Menu :size="20" /></button
@@ -111,7 +120,6 @@ onBeforeUnmount(() => {
     </header>
     <aside class="terra-sidebar">
       <RouterLink class="sidebar-brand" to="/"><BrandMark /></RouterLink>
-      <p class="sidebar-caption">开发工作区</p>
       <nav aria-label="主导航">
         <RouterLink
           v-for="item in items"
@@ -146,6 +154,7 @@ onBeforeUnmount(() => {
     </aside>
     <dialog
       ref="drawer"
+      id="mobile-navigation"
       class="nav-drawer"
       aria-label="主导航"
       @keydown="trap"
@@ -175,6 +184,7 @@ onBeforeUnmount(() => {
           :key="item.to"
           :to="item.to"
           :class="{ active: active(item.to) }"
+          :aria-current="active(item.to) ? 'page' : undefined"
           @click="closeNav"
           ><component :is="item.icon" :size="18" />{{ item.label }}</RouterLink
         >
@@ -200,7 +210,13 @@ onBeforeUnmount(() => {
     </dialog>
     <main class="terra-main">
       <div class="main-content">
-        <div v-if="failure" class="error-banner" role="alert">
+        <div
+          v-if="failure"
+          ref="failureBanner"
+          class="error-banner"
+          role="alert"
+          tabindex="-1"
+        >
           <span>{{ failure }}</span
           ><button
             class="button secondary"

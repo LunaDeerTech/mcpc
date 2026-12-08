@@ -52,7 +52,10 @@ async function more() {
       <ValueField
         :value="result.canonical_mount_path || result.path"
         label="路径"
-      /><span class="muted">{{ entries.length }} 个条目</span>
+      />
+      <span class="muted" role="status">
+        {{ cursor ? "已显示 " : "" }}{{ entries.length }} 个条目
+      </span>
     </div>
     <div
       v-if="entries.length"
@@ -75,7 +78,7 @@ async function more() {
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
     <button
       v-if="cursor"
-      class="button secondary"
+      class="button secondary more-entries"
       type="button"
       :disabled="busy"
       @click="more"
@@ -84,3 +87,9 @@ async function more() {
     </button>
   </div>
 </template>
+
+<style scoped>
+.more-entries {
+  margin-top: 12px;
+}
+</style>

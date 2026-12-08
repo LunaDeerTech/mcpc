@@ -25,7 +25,7 @@ if (!(Test-Path -LiteralPath $Config) -and !$Token) {
 # TLS 1.2 for Windows PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-$InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+$InstallDir = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $InstallDir).Path)
 $Config = [IO.Path]::GetFullPath($Config)
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($StartupMode -eq 'Boot' -and !([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -94,7 +94,9 @@ function Install-LunaWatch {
             $previousTask.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskBootTrigger'))
     $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $argsLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $watcher + '" -Binary "' + $binary + '" -Config "' + $Config + '"'
-    if ($sameTask -and $previousTask.Actions.Count -eq 1 -and $previousTask.Actions[0].Execute -eq $powerShell -and $previousTask.Actions[0].Arguments -ceq $argsLine) { return }
+    if ($sameTask -and $previousTask.Actions.Count -eq 1 -and $previousTask.Actions[0].Execute -eq $powerShell -and
+        $previousTask.Actions[0].Arguments -cmatch '^-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "([^"]+)" -Binary "([^"]+)" -Config "([^"]+)"$' -and
+        [IO.Path]::GetFullPath($Matches[1]) -eq $watcher -and [IO.Path]::GetFullPath($Matches[2]) -eq $binary -and [IO.Path]::GetFullPath($Matches[3]) -eq $Config) { return }
     if ($PanelUpdate -and $previousTask) { throw 'The registered startup task changed. Use the manual installer to repair it.' }
     $action = New-ScheduledTaskAction -Execute $powerShell -Argument $argsLine
     if ($StartupMode -eq 'Boot') {
@@ -107,7 +109,18 @@ function Install-LunaWatch {
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval ([TimeSpan]::FromMinutes(1)) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
     if ($previousTask) {
         $watchState.OldXml = Export-ScheduledTask -TaskName $taskName -TaskPath '\'
+        $watchState.Changed = $true
         Stop-ScheduledTask -InputObject $previousTask
+        # Stop is asynchronous. A still-running interactive watcher could claim
+        # the new binary before its replacement starts under the boot account.
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $registration = $scheduler.GetFolder('\').GetTask($taskName)
+        $until = [DateTime]::UtcNow.AddSeconds(10)
+        while ($registration.GetInstances(0).Count -gt 0) {
+            if ([DateTime]::UtcNow -ge $until) { throw "Previous watcher for '$taskName' did not stop" }
+            Start-Sleep -Milliseconds 200
+        }
     }
     $watchState.Changed = $true
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Description 'MCPC Luna connection and process recovery' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
@@ -129,7 +142,7 @@ $lock = Join-Path (Split-Path -Parent $Config) 'install.lock'
 if ($PanelUpdate) {
     # The running agent owns this private staging directory and lock. It has
     # already checked the artifact against the exact digest supplied by Terra.
-    $stage = $PSScriptRoot
+    $stage = if ($PSScriptRoot) { [IO.Path]::GetFullPath($PSScriptRoot) }
     if ($PanelUpdate -notmatch '^[a-f0-9-]{36}$' -or !$stage -or
         $stage -ne (Join-Path $InstallDir ('.mcpc-update-' + $PanelUpdate)) -or
         [IO.File]::ReadAllText((Join-Path $lock 'owner')) -cne $PanelUpdate) {
@@ -192,7 +205,7 @@ try {
         # this updater. Acquire the exact original process handle before exit.
         $process = [Diagnostics.Process]::GetProcessById($PanelPID)
         try {
-            if (![string]::Equals($process.MainModule.FileName, $binary, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected Luna executable' }
+            if (![string]::Equals([IO.Path]::GetFullPath($process.MainModule.FileName), $binary, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected Luna executable' }
             Write-Host "Stopping verified Luna PID $PanelPID."
             $process.Kill()
             $stopped = $true

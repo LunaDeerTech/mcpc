@@ -4,6 +4,7 @@ package terra
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -264,41 +265,7 @@ if ($mode -eq 'Boot') {
 		if os.Getenv("MCPC_TEST_WINDOWS_BOOT") != "1" {
 			t.Skip("requires an elevated disposable Windows test account")
 		}
-		probe, err := runPS("([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(probe), "True") {
-			t.Fatal("MCPC_TEST_WINDOWS_BOOT=1 requires an already elevated test account for Boot registration")
-		}
-		prior, err := luna.Status(config, oldVersion)
-		if err != nil || !prior.Running {
-			t.Fatalf("previous login task: %+v %v", prior, err)
-		}
-		t.Cleanup(func() {
-			if out, err := run("", "Logon"); err != nil {
-				t.Errorf("restore login task for panel update test: %v\n%s", err, out)
-			}
-		})
-		if out, err := run("", "Boot"); err != nil {
-			t.Fatalf("Boot install: %v\n%s", err, out)
-		}
-		bootState, err := luna.Status(config, oldVersion)
-		if err != nil || !bootState.Running || bootState.PID == prior.PID {
-			t.Fatalf("Boot mode PID: %+v %v", bootState, err)
-		}
-		identity, err := luna.Load(config, oldVersion)
-		if err != nil || identity.Config.PrivateKey != reenrolled.Config.PrivateKey || identity.Config.LunaID != reenrolled.Config.LunaID {
-			t.Fatal("Boot mode changed identity")
-		}
-		deadline := time.Now().Add(15 * time.Second)
-		for !server.broker.Online(enrollment.Luna.ID) && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !server.broker.Online(enrollment.Luna.ID) {
-			t.Fatal("Boot task did not reconnect")
-		}
-		checkTask(t, "Boot", bootState.PID)
+		testWindowsHeadlessBoot(t, server, base, oldVersion)
 	})
 	if err := os.WriteFile(manifest, []byte(strings.Repeat("0", 64)+"  "+artifactName+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -373,4 +340,78 @@ if ($mode -eq 'Boot') {
 		t.Fatal("panel update failed to preserve device credentials")
 	}
 
+}
+
+// Install for a fresh local account through a batch logon. The desktop runner
+// remains logged in as a different user throughout this test.
+func testWindowsHeadlessBoot(t *testing.T, server *Server, base, version string) {
+	t.Helper()
+	seed := make([]byte, 6)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	account := fmt.Sprintf("mcpct%x", seed)
+	dir, err := os.MkdirTemp(os.Getenv("ProgramData"), "mcpc-boot-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := server.store.CreateLuna("Windows pre-login account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(step string, extra ...string) (string, error) {
+		args := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", filepath.Join("testdata", "headless_windows.ps1"), "-Step", step, "-Root", dir, "-Account", account}
+		cmd := exec.Command("powershell.exe", append(args, extra...)...)
+		if step == "Install" {
+			cmd.Env = append(os.Environ(), "MCPC_BOOT_TEST_TOKEN="+enrollment.Token)
+		}
+		out, err := cmd.CombinedOutput()
+		return strings.ReplaceAll(string(out), enrollment.Token, "[redacted]"), err
+	}
+	t.Cleanup(func() {
+		if out, err := run("Cleanup"); err != nil {
+			t.Errorf("clean up disposable account: %v\n%s", err, out)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	if out, err := run("Install", "-Terra", base); err != nil {
+		t.Fatalf("boot installation from batch session: %v\n%s", err, out)
+	}
+	cfg := filepath.Join(dir, "device", "config.json")
+	wait := func(previousPID int) int {
+		t.Helper()
+		until := time.Now().Add(35 * time.Second)
+		for {
+			status, err := luna.Status(cfg, version)
+			hello, online := server.broker.Status(enrollment.Luna.ID)
+			if err == nil && status.Running && status.PID != previousPID && online && hello.Version == version {
+				return status.PID
+			}
+			if time.Now().After(until) {
+				t.Fatalf("expected authenticated headless device: status=%+v error=%v online=%v", status, err, online)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	pid := wait(0)
+	inspect := func(pid int) {
+		t.Helper()
+		out, err := run("Inspect", "-LunaPid", fmt.Sprint(pid))
+		if err != nil {
+			t.Fatalf("inspect S4U session: %v\n%s", err, out)
+		}
+		t.Log(strings.TrimSpace(out))
+	}
+	inspect(pid)
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Release()
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	inspect(wait(pid))
 }

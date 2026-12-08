@@ -9,14 +9,14 @@ Model Context Protocol endpoint while Luna keeps the connection outbound.
 Build both binaries:
 
 ```sh
-make build VERSION=0.5.4
+make build VERSION=0.6.0
 ```
 
 To serve macOS/Linux/Windows downloads as well, build the six Luna
 artifacts and their checksum manifest:
 
 ```sh
-make build-luna VERSION=0.5.4
+make build-luna VERSION=0.6.0
 ```
 
 macOS computer use embeds a signed native helper in each Luna binary. Building
@@ -42,7 +42,7 @@ docker compose -f deploy/docker-compose.ghcr.yml pull
 docker compose -f deploy/docker-compose.ghcr.yml up -d
 ```
 
-The GHCR Compose file uses the fixed published `0.5.4` image and only requires
+The GHCR Compose file uses the fixed published `0.6.0` image and only requires
 `MCPC_PUBLIC_URL` and `MCPC_ADMIN_PASSWORD`. The repository package is private,
 so `docker login ghcr.io` requires a GitHub token with package read access. It maps
 port `8080` to the container's plain HTTP port 8080 and persists the SQLite
@@ -219,11 +219,11 @@ and write packages.
 Create and push a release tag from a clean checkout:
 
 ```sh
-git tag -a v0.5.4 -m "Release v0.5.4"
+git tag -a v0.6.0 -m "Release v0.6.0"
 git push origin main --follow-tags
 ```
 
-The workflow publishes `ghcr.io/<owner>/<repository>` with `0.5.4`, `0.5`,
+The workflow publishes `ghcr.io/<owner>/<repository>` with `0.6.0`, `0.6`,
 and `latest` tags. GitHub may keep a newly published package private until its
 package visibility is changed in the repository's Packages settings. The
 workflow also supports manual dispatch with a version input for retrying a

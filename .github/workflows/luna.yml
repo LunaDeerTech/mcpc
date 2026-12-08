@@ -91,8 +91,16 @@ jobs:
         run: |
           go test -tags computer_helper ./internal/computer
           MCPC_LUNA_TARGETS="darwin-amd64 darwin-arm64" sh scripts/build-luna.sh
+      - name: Check out the released Windows upgrade baseline
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v6
+        with:
+          ref: v0.6.0
+          path: .test-baselines/windows-luna-0.6.0
+          persist-credentials: false
       - name: Windows installer integration
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.go.outcome == 'success' }}
         env:
           MCPC_TEST_WINDOWS_BOOT: "1"
-        run: python .github/report-test.py go test ./internal/terra -run TestWindowsInstaller -count=1 -timeout 6m -v
+          MCPC_TEST_WINDOWS_BASELINE_DIR: ${{ github.workspace }}/.test-baselines/windows-luna-0.6.0
+        run: python .github/report-test.py go test ./internal/terra -run TestWindowsInstaller -count=1 -timeout 9m -v

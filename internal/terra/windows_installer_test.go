@@ -24,7 +24,7 @@ import (
 )
 
 func TestWindowsInstallerEnrollUpgradeRotateAndRejectBadChecksum(t *testing.T) {
-	const oldVersion, targetVersion = "0.90.1", "0.90.2"
+	const oldVersion, targetVersion = "0.6.0", "0.90.2"
 	dir := t.TempDir()
 	artifacts := filepath.Join(dir, "artifacts")
 	if err := os.MkdirAll(artifacts, 0o700); err != nil {
@@ -41,6 +41,9 @@ func TestWindowsInstallerEnrollUpgradeRotateAndRejectBadChecksum(t *testing.T) {
 		t.Helper()
 		build := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-X main.version="+version, "-o", artifact, "./cmd/mcpc-luna")
 		build.Dir = filepath.Join("..", "..")
+		if baseline := os.Getenv("MCPC_TEST_WINDOWS_BASELINE_DIR"); version == oldVersion && baseline != "" {
+			build.Dir = baseline
+		}
 		if output, err := build.CombinedOutput(); err != nil {
 			t.Fatalf("build Luna %s: %v\n%s", version, err, output)
 		}
@@ -340,6 +343,34 @@ if ($mode -eq 'Boot') {
 		t.Fatal("panel update failed to preserve device credentials")
 	}
 
+	// A first hello can succeed even if the replacement process or its connection
+	// dies shortly after the installer returns. Observe live heartbeats beyond
+	// the broker's 40-second inactivity timeout.
+	device, err := server.store.GetLuna(enrollment.Luna.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousSeen := device.LastSeen
+	heartbeats := 0
+	for until := time.Now().Add(50 * time.Second); time.Now().Before(until); {
+		time.Sleep(time.Second)
+		if !server.broker.Online(enrollment.Luna.ID) {
+			t.Fatal("replacement Luna went offline after the installer returned")
+		}
+		device, err = server.store.GetLuna(enrollment.Luna.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if device.LastSeen.After(previousSeen) {
+			heartbeats++
+			previousSeen = device.LastSeen
+		}
+	}
+	stable, err := luna.Status(config, "")
+	if err != nil || !stable.Running || stable.PID != newStatus.PID || heartbeats < 3 {
+		t.Fatalf("post-update stability: pid=%d want=%d running=%t heartbeats=%d err=%v", stable.PID, newStatus.PID, stable.Running, heartbeats, err)
+	}
+	t.Logf("replacement PID %d remained online for 50s with %d heartbeats", stable.PID, heartbeats)
 }
 
 // Install for a fresh local account through a batch logon. The desktop runner

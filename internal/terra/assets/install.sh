@@ -134,7 +134,17 @@ matching_pids() {
 	# process is never terminated. Numeric UID avoids username-column truncation
 	# on systems whose login names exceed ps's default width.
 	current_uid=$(id -u)
-	ps -axo uid=,pid=,command= 2>/dev/null | awk -v self="$$" -v uid="$current_uid" -v config="$config" '
+	if command -v ps >/dev/null 2>&1; then
+		ps -ww -axo uid=,pid=,command= 2>/dev/null
+	elif [ -d /proc/self ]; then
+		# procps is optional on minimal Linux. Restrict reads to the account
+		# that is installing Luna, just as the ps path does below.
+		find /proc -maxdepth 1 -type d -name '[0-9]*' -uid "$current_uid" -print 2>/dev/null |
+			while IFS= read -r proc; do
+				line=$(tr '\000' ' ' 2>/dev/null <"$proc/cmdline") || continue
+				printf '%s %s %s\n' "$current_uid" "${proc##*/}" "$line"
+			done
+	fi | awk -v self="$$" -v uid="$current_uid" -v config="$config" '
 		{
 			pair = "--config " config
 			equal = "--config=" config
@@ -195,6 +205,34 @@ systemd_user_available() {
 	# show-environment talks to the user manager without requiring a unit to
 	# exist. This distinguishes a real manager from a missing D-Bus session.
 	systemctl --user show-environment >/dev/null 2>&1
+}
+
+# Linger applies to the user's systemd manager, not just one service.
+# Ask logind as the installing user; never solicit an administrator password.
+report_linux_boot_mode() {
+	if [ "$service_mode" != systemd ]; then
+		info "Boot startup: not configured. Without a systemd user manager this background process must be started again after a reboot."
+		info "For unattended startup, run the installer with a systemd user manager or configure the host's supervisor to run Luna."
+		return
+	fi
+	uid=$(id -u)
+	if command -v loginctl >/dev/null 2>&1; then
+		if [ "$(loginctl show-user "$uid" -p Linger --value 2>/dev/null)" != yes ]; then
+			loginctl --no-ask-password enable-linger "$uid" >/dev/null 2>&1 || :
+		fi
+		if [ "$(loginctl show-user "$uid" -p Linger --value 2>/dev/null)" = yes ]; then
+			info "Boot startup: enabled before login (systemd user lingering)."
+			return
+		fi
+	fi
+	info "Boot startup: enabled at user login. Pre-login startup could not be confirmed."
+	info "An administrator can enable it with: loginctl enable-linger $uid"
+}
+
+# Unit files use their own quoting and percent specifiers. The colon prefix
+# on ExecStart disables dollar expansion, preserving literal dollar signs.
+systemd_path() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g'
 }
 
 stop_service() {
@@ -325,6 +363,90 @@ download_file() {
 	fi
 }
 
+# The running Luna has verified this candidate, acquired install.lock and
+# launched this local installer outside its own service. Keep the descriptor,
+# service mode, configuration and credentials of this exact instance.
+if [ "${1:-}" = "--apply-staged-update" ]; then
+	trap - EXIT HUP INT TERM
+	[ "$#" -eq 7 ] || exit 2
+	binary=$2; config=$3; update_id=$4; runtime_version=$5; service_mode=$6; old_pid=$7
+	config_dir=$(dirname "$config")
+	stage=$(dirname "$0")
+	candidate="$stage/mcpc-luna"
+	backup="$stage/previous"
+	installer_lock="$config_dir/install.lock"
+	plist="$HOME/Library/LaunchAgents/com.lunadeertech.mcpc-luna.plist"
+	case "$0" in /*/install.sh) ;; *) exit 2 ;; esac
+	case "$update_id" in ""|*[!0-9a-f-]*) exit 2 ;; esac
+	[ "$stage" = "$(dirname "$binary")/.mcpc-update-$update_id" ] &&
+		[ ! -L "$stage" ] && [ "$(cat "$installer_lock/owner")" = "$update_id" ] || exit 2
+	case "$service_mode" in systemd|launchd|background) ;; *) exit 2 ;; esac
+	restart_existing() {
+		case "$service_mode" in
+			systemd) systemctl --user start mcpc-luna.service ;;
+			launchd) launchctl bootstrap "gui/$(id -u)" "$plist" ;;
+			background) "$binary" start --config "$config" ;;
+		esac
+	}
+	stop_existing() {
+		case "$service_mode" in
+			systemd) systemctl --user stop mcpc-luna.service ;;
+			launchd) launchctl bootout "gui/$(id -u)/com.lunadeertech.mcpc-luna" ;;
+			background) "${1:-$binary}" stop --config "$config" ;;
+		esac
+	}
+	stopped=0
+	installed=0
+	panel_cleanup() {
+		rc=$?
+		trap - EXIT HUP INT TERM
+		set +e
+		if [ "$rc" -ne 0 ]; then
+			message="Update failed before replacement. See luna-update.log."
+			if [ "$stopped" -eq 1 ]; then
+				message="Update failed; previous Luna could not be restarted. See luna-update.log."
+				restored=1
+				if [ "$installed" -eq 1 ]; then
+					stop_existing "$backup" || :
+					mv -f "$backup" "$binary" || restored=0
+				fi
+				if [ "$restored" -eq 1 ] && restart_existing && (runtime_version=$old_runtime_version; verify_running_instance); then
+					message="Update failed; the previous Luna was restored. See luna-update.log."
+				fi
+			fi
+			printf '%s\n%s\n' "$update_id" "$message" >"$config.update-failure.tmp.$$" &&
+				mv -f "$config.update-failure.tmp.$$" "$config.update-failure"
+		fi
+		# Keep a recovery copy if swapping it back failed.
+		if [ "$rc" -eq 0 ] || [ "$installed" -eq 0 ] || [ ! -e "$backup" ]; then
+			rm -f "$candidate" "$backup" "$0"
+			rmdir "$stage" || :
+		fi
+		rm -f "$installer_lock/owner"
+		rmdir "$installer_lock" || :
+		if [ "$service_mode" = launchd ]; then launchctl remove "tech.lunadeer.mcpc.update.$update_id" || :; fi
+		exit "$rc"
+	}
+	trap panel_cleanup EXIT
+	trap 'exit 1' HUP INT TERM
+	exec >>"$config_dir/luna-update.log" 2>&1
+	state=$("$binary" status --config "$config" --json)
+	old_runtime_version=$(printf '%s' "$state" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+	[ -n "$old_runtime_version" ] || exit 1
+	printf '%s' "$state" | grep -Eq '"running"[[:space:]]*:[[:space:]]*true' || exit 1
+	running_pid=$(printf '%s' "$state" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	[ "$running_pid" = "$old_pid" ] || exit 1
+	[ "$service_mode" != launchd ] || [ -f "$plist" ] || exit 1
+	ln "$binary" "$backup" || cp -p "$binary" "$backup"
+	stop_existing
+	stopped=1
+	mv -f "$candidate" "$binary"
+	installed=1
+	restart_existing
+	verify_running_instance
+	exit 0
+fi
+
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--token) [ "$#" -ge 2 ] || { echo "--token requires a value" >&2; exit 2; }; token=$2; shift 2 ;;
@@ -347,6 +469,9 @@ case "$os" in
 	*) fail "MCPC Luna supports macOS and Linux only." "Detected operating system: $os" ;;
 esac
 arch=$(uname -m)
+if [ "$os" = darwin ] && [ -e "/Library/LaunchDaemons/com.lunadeertech.mcpc-luna.boot.$(id -u).plist" ]; then
+	fail "Headless boot startup is enabled for this account." "Disable it with scripts/macos-luna-boot.sh before running the login installer; you can enable it again after the update."
+fi
 case "$arch" in
 	x86_64|amd64) arch=amd64 ;;
 	aarch64|arm64) arch=arm64 ;;
@@ -362,21 +487,29 @@ fi
 if ! config_dir=$(CDPATH= cd -P "$config_dir" && pwd); then
 	fail "Unable to resolve the Luna configuration directory." "Config directory: $config_dir"
 fi
+if ! install_dir=$(CDPATH= cd -P "$install_dir" && pwd); then
+	fail "Unable to resolve the Luna installation directory."
+fi
+if [ "$os" = linux ]; then
+	case "$install_dir$config_dir" in
+		*[[:cntrl:]]*) fail "Linux service paths cannot contain control characters." ;;
+	esac
+fi
 binary="$install_dir/mcpc-luna"
 tmp="$binary.tmp.$$"
 url="${terra_url%/}/downloads/luna/$os/$arch"
 manifest_tmp="$config_dir/SHA256SUMS.tmp.$$"
 manifest_url="${terra_url%/}/downloads/luna/manifest"
 config="$config_dir/config.json"
-installer_lock="$config_dir/install.lock"
 iteration=0
-while ! mkdir "$installer_lock" >/dev/null 2>&1; do
+while ! mkdir "$config_dir/install.lock" >/dev/null 2>&1; do
 	iteration=$((iteration + 1))
 	if [ "$iteration" -ge 30 ]; then
-		fail "Another Luna installation is already in progress." "Lock: $installer_lock"
+		fail "Another Luna installation is already in progress." "Lock: $config_dir/install.lock"
 	fi
 	sleep 1
 done
+installer_lock="$config_dir/install.lock"
 old_version=""
 if [ -x "$binary" ]; then
 	old_version=$("$binary" version 2>/dev/null || true)
@@ -486,19 +619,28 @@ if [ "$service_mode" = launchd ]; then
 		fail "Unable to create the LaunchAgents directory." "Directory: $service_dir"
 	fi
 	backup_service_descriptor "$plist"
+	xml_text() {
+		printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+	}
+	plist_binary=$(xml_text "$binary")
+	plist_config=$(xml_text "$config")
+	plist_log_dir=$(xml_text "$config_dir")
 	cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.lunadeertech.mcpc-luna</string>
-<key>ProgramArguments</key><array><string>$binary</string><string>run</string><string>--config</string><string>$config</string></array>
+<key>ProgramArguments</key><array><string>$plist_binary</string><string>run</string><string>--config</string><string>$plist_config</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-<key>StandardOutPath</key><string>$config_dir/luna.log</string>
-<key>StandardErrorPath</key><string>$config_dir/luna.err</string>
+<key>StandardOutPath</key><string>$plist_log_dir/luna.log</string>
+<key>StandardErrorPath</key><string>$plist_log_dir/luna.err</string>
 </dict></plist>
 EOF
 	info "Reloading launchd service..."
 	launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
+	if ! launchctl enable "gui/$(id -u)/com.lunadeertech.mcpc-luna"; then
+		fail "Unable to enable the Luna login service." "Install from an active desktop session for this user."
+	fi
 	if ! launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1; then
 		fail "Unable to start the Luna service." "The previous Luna installation was restored when possible." "Error log: $config_dir/luna.err"
 	fi
@@ -522,7 +664,7 @@ Description=MCPC Luna reverse agent
 After=network-online.target
 
 [Service]
-ExecStart=$binary run --config $config
+ExecStart=":$(systemd_path "$binary")" run --config "$(systemd_path "$config")"
 Restart=always
 RestartSec=5
 
@@ -576,6 +718,9 @@ info "Version: $installed_version"
 info "Binary:  $binary"
 info "Config:  $config"
 info "Service: $service_status"
+if [ "$os" = linux ]; then
+	report_linux_boot_mode
+fi
 install_succeeded=1
 if [ -n "$binary_backup" ]; then
 	rm -f "$binary_backup" || true

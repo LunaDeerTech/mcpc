@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,11 +48,18 @@ func (s *Server) createTunnel(ctx context.Context, claims *auth.Claims, projectI
 	if claims == nil || !claims.Scopes["tunnels.manage"] {
 		return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant tunnels.manage"}
 	}
+	if in.ExpiresInSeconds < 0 || in.ExpiresInSeconds > int(maxTunnelTTL/time.Second) {
+		return nil, codedError{"INVALID_REQUEST", "expires_in_seconds must be between 1 and 86400 when setting a lifetime"}
+	}
 	mount, err := s.store.GetMountContext(ctx, in.MountID)
 	if err != nil || mount.ProjectID != projectID || !mount.CanTunnel {
 		return nil, codedError{"PERMISSION_DENIED", "mount tunnel permission is disabled"}
 	}
-	if !s.broker.HasCapability(mount.LunaID, "tunnel_proxy") {
+	hello, online := s.broker.Status(mount.LunaID)
+	if !online {
+		return nil, codedError{"LUNA_OFFLINE", "Luna is offline"}
+	}
+	if !slices.Contains(hello.Capabilities, "tunnel_proxy") {
 		return nil, codedError{"LUNA_UPGRADE_REQUIRED", "connected Luna does not support tunnel_proxy"}
 	}
 	out, err := s.call(ctx, claims, projectID, mount.ID, "resolve_tunnel_target", "tunnels.manage", protocol.ProcessOutputRequest{ProcessID: in.ProcessID})
@@ -66,12 +74,9 @@ func (s *Server) createTunnel(ctx context.Context, claims *auth.Claims, projectI
 	if !ok || portFloat <= 0 || portFloat > 65535 {
 		return nil, codedError{"OPERATION_FAILED", "invalid managed process port"}
 	}
-	ttl := time.Duration(in.ExpiresInSeconds) * time.Second
-	if ttl <= 0 {
-		ttl = defaultTunnelTTL
-	}
-	if ttl > maxTunnelTTL {
-		return nil, codedError{"INVALID_REQUEST", "expires_in_seconds may not exceed 86400"}
+	ttl := defaultTunnelTTL
+	if in.ExpiresInSeconds != 0 {
+		ttl = time.Duration(in.ExpiresInSeconds) * time.Second
 	}
 	t, err := s.store.CreateTunnelContext(ctx, projectID, mount.ID, mount.LunaID, in.ProcessID, int(portFloat), time.Now().UTC().Add(ttl))
 	if err != nil {
@@ -262,7 +267,14 @@ func (s *Server) tunnelProxy(w http.ResponseWriter, r *http.Request) {
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			status := http.StatusBadGateway
-			if errors.Is(err, context.DeadlineExceeded) {
+			switch {
+			case errors.Is(err, agent.ErrTunnelTargetGone):
+				_ = s.store.CloseTunnelsForProcess(t.ProjectID, t.MountID, t.ProcessID)
+				http.Error(w, "tunnel target process has exited", http.StatusGone)
+				return
+			case errors.Is(err, agent.ErrOffline):
+				status = http.StatusServiceUnavailable
+			case errors.Is(err, context.DeadlineExceeded):
 				status = http.StatusGatewayTimeout
 			}
 			http.Error(w, "tunnel upstream unavailable", status)

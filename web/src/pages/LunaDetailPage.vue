@@ -30,8 +30,7 @@ import DirectoryContents from "../components/DirectoryContents.vue";
 import AppModal from "../components/AppModal.vue";
 import NameForm from "../components/NameForm.vue";
 import EnrollmentModal from "../components/EnrollmentModal.vue";
-import CopyButton from "../components/CopyButton.vue";
-import CommandPlatformPicker from "../components/CommandPlatformPicker.vue";
+import LunaUpdateModal from "../components/LunaUpdateModal.vue";
 import LunaKeepAwakeSettings from "../components/LunaKeepAwakeSettings.vue";
 import { useToast } from "../composables/toast";
 const route = useRoute(),
@@ -111,27 +110,13 @@ const path = ref(""),
     install_command: string;
     windows_install_command?: string;
   } | null>(null);
-const updateTarget = ref<"unix" | "windows">("unix");
-watch(updateOpen, (open) => {
-  if (open)
-    updateTarget.value = luna.value?.os === "windows" ? "windows" : "unix";
+watch(id, () => {
+  updateOpen.value = false;
 });
-const updateCommand = computed(() => {
-  const device = luna.value;
-  if (!device) return "";
-  const command =
-    updateTarget.value === "windows"
-      ? device.windows_update_command
-      : device.unix_update_command;
-  if (command) return command;
-  const legacy = device.update_command || "";
-  if (updateTarget.value === "windows") {
-    return device.os === "windows" && !/^\s*curl\b/i.test(legacy) ? legacy : "";
-  }
-  return !device.os || device.os === "darwin" || device.os === "linux"
-    ? legacy
-    : "";
-});
+function updateVersion(version: string) {
+  if (luna.value && version !== luna.value.version)
+    luna.value = { ...luna.value, version };
+}
 let request = 0;
 async function browse() {
   if (!luna.value || browseLoading.value) return;
@@ -319,7 +304,7 @@ async function action(kind: "rotate" | "revoke") {
           <div v-if="browseLoading" class="loading-panel compact" role="status">
             <span class="spinner" />正在读取目录…
           </div>
-          <DirectoryContents v-if="directory" :result="directory" />
+          <DirectoryContents v-if="directory" :luna-id="id" :result="directory" />
         </div>
       </section>
       <section class="panel settings-panel">
@@ -364,50 +349,14 @@ async function action(kind: "rotate" | "revoke") {
         </div>
       </section></template
     >
-    <AppModal
+    <LunaUpdateModal
+      v-if="luna"
+      :key="luna.id"
+      :luna="luna"
       :open="updateOpen"
-      :title="`更新 Luna 客户端 · ${luna?.name || ''}`"
-      wide
       @close="updateOpen = false"
-      ><div class="stack">
-        <CommandPlatformPicker v-model="updateTarget" name="update-platform">
-          <p>
-            在目标设备的{{
-              updateTarget === "windows" ? " PowerShell " : "终端"
-            }}运行以下命令。更新会保留现有 Luna 身份，不需要重新注册。
-          </p>
-          <p v-if="!updateCommand" class="error-banner" role="alert">
-            Terra 未提供此系统的更新命令。请升级 Terra 并刷新页面后重试。
-          </p>
-          <div v-else class="command-block">
-            <div class="command-heading">
-              <strong>更新命令</strong
-              ><CopyButton
-                :key="updateCommand"
-                :value="updateCommand"
-                label="复制命令"
-                @copied="show('更新命令已复制', 'success')"
-              />
-            </div>
-            <code tabindex="0">{{ updateCommand }}</code>
-          </div>
-          <p v-if="updateCommand" class="muted">
-            {{
-              updateTarget === "windows"
-                ? "请使用安装 Luna 时的 Windows 用户运行。命令会下载最新客户端并重新启动后台进程；重新登录后需手动启动。"
-                : "命令会下载当前平台的最新 Luna 客户端并重启对应的用户级服务。"
-            }}
-          </p>
-        </CommandPlatformPicker>
-      </div>
-      <template #footer
-        ><div class="modal-actions">
-          <button class="button primary" @click="updateOpen = false">
-            完成
-          </button>
-        </div></template
-      ></AppModal
-    >
+      @version="updateVersion"
+    />
     <AppModal
       :open="rotateOpen"
       :title="`轮换设备凭据 · ${luna?.name || ''}`"

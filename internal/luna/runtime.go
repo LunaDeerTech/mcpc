@@ -1,7 +1,6 @@
 package luna
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -18,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -33,41 +31,36 @@ import (
 
 const (
 	MaxFileBytes  = 1 << 20
-	MaxHTTPBytes  = 2 << 20
+	MaxHTTPBytes  = protocol.MaxHTTPFetchBytes
 	MaxCommandOut = 512 << 10
 	MaxLogBytes   = 4 << 20
 	MaxProcesses  = 8
 )
 
 type Runtime struct {
-	mu        sync.RWMutex
-	writeMu   sync.Mutex
-	processes map[string]*managedProcess
-	computer  *computer.Controller
-	running   int
-	closed    bool
+	processChanged chan struct{}
+	mu             sync.RWMutex
+	writeMu        sync.Mutex
+	processes      map[string]*managedProcess
+	computer       *computer.Controller
+	running        int
+	completed      []completedProcess
+	historyBytes   int
+	historyTimer   *time.Timer
+	closed         bool
 }
 
 type managedProcess struct {
-	info      protocol.ProcessInfo
-	cmd       *exec.Cmd
-	stdout    *ringBuffer
-	stderr    *ringBuffer
-	done      chan struct{}
-	mu        sync.RWMutex
-	port      int
-	startedAt time.Time
-}
-
-type ringBuffer struct {
-	mu     sync.Mutex
-	data   []byte
-	start  uint64
-	closed bool
+	info   protocol.ProcessInfo
+	cmd    *exec.Cmd
+	stdout *ringBuffer
+	stderr *ringBuffer
+	done   chan struct{}
+	mu     sync.RWMutex
 }
 
 func NewRuntime() *Runtime {
-	return &Runtime{processes: make(map[string]*managedProcess), computer: computer.New()}
+	return &Runtime{processes: make(map[string]*managedProcess), computer: computer.New(), processChanged: make(chan struct{}, 1)}
 }
 
 // Close terminates all managed process groups. It is called when the Luna
@@ -79,6 +72,9 @@ func (r *Runtime) Close() {
 		return
 	}
 	r.closed = true
+	if r.historyTimer != nil {
+		r.historyTimer.Stop()
+	}
 	processes := make([]*managedProcess, 0, len(r.processes))
 	for _, p := range r.processes {
 		processes = append(processes, p)
@@ -124,15 +120,15 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 	if permission := requiredPermission(operation); permission != "" && !req.Permissions[permission] {
 		return failure("PERMISSION_DENIED", "operation is not enabled for this mount")
 	}
-	if operation == "computer_status" || operation == "computer_screenshot" || operation == "computer_action" {
+	if requiredPermission(operation) == "computer_use" {
 		if req.ProjectID == "" || req.MountID == "" {
 			return failure("INVALID_MOUNT", "project and mount identity are required for computer use")
 		}
-		var action protocol.ComputerActionRequest
-		if err := decode(req.Payload, &action); err != nil {
+		var request protocol.ComputerRequest
+		if err := decode(req.Payload, &request); err != nil {
 			return failure("INVALID_ARGUMENT", err.Error())
 		}
-		result, err := r.computer.Handle(ctx, operation, action)
+		result, err := r.computer.Handle(ctx, operation, request)
 		if err != nil {
 			return failure(errorCode(err), err.Error())
 		}
@@ -154,10 +150,10 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 	case "list_mounts":
 		payload = map[string]any{"mount_id": req.MountID, "path": req.MountPath}
 	case "list_directory":
-		var p protocol.PathRequest
+		var p protocol.DirectoryRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.listDirectory(req.MountPath, p.Path)
+			payload, err = r.listDirectory(ctx, req.MountPath, p)
 		}
 	case "stat_path":
 		var p protocol.PathRequest
@@ -169,25 +165,25 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 		var p protocol.FileReadRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.readFile(req.MountPath, p)
+			payload, err = r.readFile(ctx, req.MountPath, p)
 		}
 	case "search_files":
 		var p protocol.SearchRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.searchFiles(req.MountPath, p)
+			payload, err = r.searchFiles(ctx, req.MountPath, p)
 		}
 	case "write_file":
 		var p protocol.FileWriteRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.writeFile(req.MountPath, p)
+			payload, err = r.writeFile(ctx, req.MountPath, p)
 		}
 	case "apply_patch":
 		var p protocol.PatchRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.applyPatch(req.MountPath, p)
+			payload, err = r.applyPatch(ctx, req.MountPath, p)
 		}
 	case "create_directory":
 		var p protocol.PathRequest
@@ -199,7 +195,7 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 		var p protocol.MoveCopyRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.copyPath(req.MountPath, p)
+			payload, err = r.copyPath(ctx, req.MountPath, p)
 		}
 	case "move_path":
 		var p protocol.MoveCopyRequest
@@ -217,7 +213,13 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 		var p protocol.RunCommandRequest
 		err = decode(req.Payload, &p)
 		if err == nil {
-			payload, err = r.runCommand(ctx, req.MountPath, p)
+			result, commandErr := r.runCommand(ctx, req.MountPath, p)
+			if result != nil && result.TimedOut && errors.Is(commandErr, context.DeadlineExceeded) {
+				response := failure("TIMEOUT", commandErr.Error())
+				response.Payload, _ = json.Marshal(result)
+				return response
+			}
+			payload, err = result, commandErr
 		}
 	case "start_process":
 		var p protocol.StartProcessRequest
@@ -270,7 +272,7 @@ func (r *Runtime) Handle(ctx context.Context, operation string, req protocol.Req
 
 func requiredPermission(operation string) string {
 	switch operation {
-	case "computer_status", "computer_screenshot", "computer_action":
+	case "computer_status", "computer_screenshot", protocol.ComputerScreenshotRegion, "computer_action", protocol.ComputerActionObserve:
 		return "computer_use"
 	case "list_directory", "stat_path", "read_file", "search_files":
 		return "read"
@@ -342,43 +344,6 @@ func cleanRelative(path string) (string, error) {
 	return clean, nil
 }
 
-func (r *Runtime) listDirectory(rootPath, path string) (any, error) {
-	root, err := openRoot(rootPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	rel, err := cleanRelative(path)
-	if err != nil {
-		return nil, err
-	}
-	dir, err := root.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
-	type item struct {
-		Name string `json:"name"`
-		Dir  bool   `json:"directory"`
-		Size int64  `json:"size,omitempty"`
-	}
-	out := make([]item, 0, len(entries))
-	for _, entry := range entries {
-		info, infoErr := entry.Info()
-		item := item{Name: entry.Name(), Dir: entry.IsDir()}
-		if infoErr == nil && !entry.IsDir() {
-			item.Size = info.Size()
-		}
-		out = append(out, item)
-	}
-	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
-	return map[string]any{"path": path, "entries": out, "canonical_mount_path": canonicalPath(rootPath)}, nil
-}
-
 func canonicalPath(path string) string {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -404,7 +369,7 @@ func (r *Runtime) statPath(rootPath, path string) (any, error) {
 	return map[string]any{"path": path, "name": info.Name(), "size": info.Size(), "directory": info.IsDir(), "mode": info.Mode().String(), "modified_at": info.ModTime().UTC()}, nil
 }
 
-func (r *Runtime) readFile(rootPath string, req protocol.FileReadRequest) (*protocol.FileResult, error) {
+func (r *Runtime) readFile(ctx context.Context, rootPath string, req protocol.FileReadRequest) (*protocol.FileResult, error) {
 	root, err := openRoot(rootPath)
 	if err != nil {
 		return nil, err
@@ -414,41 +379,72 @@ func (r *Runtime) readFile(rootPath string, req protocol.FileReadRequest) (*prot
 	if err != nil {
 		return nil, err
 	}
-	info, err := root.Stat(rel)
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
-		return nil, errors.New("cannot read a directory")
-	}
-	limit := req.Limit
-	if limit <= 0 || limit > MaxFileBytes {
-		limit = MaxFileBytes
-	}
 	if req.Offset < 0 {
 		return nil, errors.New("offset must be non-negative")
+	}
+	// Reject special files before opening: opening a named pipe may otherwise
+	// block waiting for a writer. Recheck the actual opened file below.
+	if info, err := root.Stat(rel); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, errors.New("read_file requires a regular file")
 	}
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if _, err := f.Seek(req.Offset, io.SeekStart); err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	truncated := int64(len(data)) > limit
-	if truncated {
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("read_file requires a regular file")
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > MaxFileBytes {
+		limit = MaxFileBytes
+	}
+
+	// Hash the same open file, including exactly the bytes returned to the
+	// caller. Reopening the path could select a newer atomic replacement.
+	h := sha256.New()
+	source := fileContextReader{ctx, f}
+	var reader io.Reader = source
+	if req.OmitSHA256 {
+		if _, err := f.Seek(req.Offset, io.SeekStart); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := io.Copy(h, io.LimitReader(source, req.Offset)); err != nil {
+			return nil, err
+		}
+		reader = io.TeeReader(source, h)
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	result := &protocol.FileResult{Path: req.Path, Size: info.Size(), Truncated: int64(len(data)) > limit}
+	if result.Truncated {
 		data = data[:limit]
+		result.NextOffset = req.Offset + limit
 	}
-	fullHash, err := hashRootFile(root, rel)
+	if !req.OmitSHA256 {
+		if result.Truncated {
+			if _, err := io.Copy(h, source); err != nil {
+				return nil, err
+			}
+		}
+		result.SHA256 = hex.EncodeToString(h.Sum(nil))
+	}
+	after, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	result := &protocol.FileResult{Path: req.Path, SHA256: fullHash, Size: info.Size(), Truncated: truncated}
+	if !info.ModTime().Equal(after.ModTime()) || info.Size() != after.Size() {
+		return nil, errors.New("conflict: file changed during read")
+	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8Valid(data) {
 		result.Encoding = "base64"
 		result.Content = base64.StdEncoding.EncodeToString(data)
@@ -459,24 +455,11 @@ func (r *Runtime) readFile(rootPath string, req protocol.FileReadRequest) (*prot
 	return result, nil
 }
 
-func hashRootFile(root *os.Root, rel string) (string, error) {
-	f, err := root.Open(rel)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 func utf8Valid(data []byte) bool {
 	return !bytes.Contains(data, []byte{0xff, 0xfe}) && utf8.Valid(data)
 }
 
-func (r *Runtime) writeFile(rootPath string, req protocol.FileWriteRequest) (any, error) {
+func (r *Runtime) writeFile(ctx context.Context, rootPath string, req protocol.FileWriteRequest) (any, error) {
 	// Serialize writes within one Luna so expected_sha256 behaves as a
 	// compare-and-swap operation for concurrent MCP requests.
 	r.writeMu.Lock()
@@ -490,13 +473,30 @@ func (r *Runtime) writeFile(rootPath string, req protocol.FileWriteRequest) (any
 	if err != nil || rel == "." {
 		return nil, errors.New("invalid file path")
 	}
-	if req.ExpectedSHA256 != "" {
-		current, readErr := root.ReadFile(rel)
-		if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
-			return nil, readErr
+	mode := os.FileMode(0600)
+	if info, statErr := root.Stat(rel); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("write_file requires a regular file")
 		}
-		sum := sha256.Sum256(current)
-		if hex.EncodeToString(sum[:]) != strings.ToLower(req.ExpectedSHA256) {
+		mode = info.Mode().Perm()
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, statErr
+	}
+	if req.ExpectedSHA256 != "" {
+		current, err := root.Open(rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, errors.New("conflict: expected file no longer exists")
+		}
+		if err != nil {
+			return nil, err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, fileContextReader{ctx, current})
+		current.Close()
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), req.ExpectedSHA256) {
 			return nil, errors.New("conflict: expected sha256 does not match")
 		}
 	}
@@ -533,11 +533,18 @@ func (r *Runtime) writeFile(rootPath string, req protocol.FileWriteRequest) (any
 		tmp.Close()
 		return nil, err
 	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return nil, err
+	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := parentRoot.Rename(tmpBase, filepath.Base(rel)); err != nil {
@@ -547,12 +554,12 @@ func (r *Runtime) writeFile(rootPath string, req protocol.FileWriteRequest) (any
 	return map[string]any{"path": req.Path, "size": len(data), "sha256": hex.EncodeToString(sum[:])}, nil
 }
 
-func (r *Runtime) applyPatch(rootPath string, req protocol.PatchRequest) (any, error) {
+func (r *Runtime) applyPatch(ctx context.Context, rootPath string, req protocol.PatchRequest) (any, error) {
 	path, hunks, err := parsePatch(req.Patch)
 	if err != nil {
 		return nil, err
 	}
-	read, err := r.readFile(rootPath, protocol.FileReadRequest{Path: path, Limit: MaxFileBytes})
+	read, err := r.readFile(ctx, rootPath, protocol.FileReadRequest{Path: path, Limit: MaxFileBytes})
 	if err != nil {
 		return nil, err
 	}
@@ -562,9 +569,7 @@ func (r *Runtime) applyPatch(rootPath string, req protocol.PatchRequest) (any, e
 	if read.Encoding != "utf8" {
 		return nil, errors.New("patch only supports UTF-8 text files")
 	}
-	// Lock against the exact bytes used to compute the patch. readFile's hash
-	// is a separate read and may observe a concurrent atomic replacement.
-	originalSHA256 := sha256String([]byte(read.Content))
+	originalSHA256 := read.SHA256
 	if req.ExpectedSHA256 != "" && !strings.EqualFold(req.ExpectedSHA256, originalSHA256) {
 		return nil, errors.New("conflict: expected sha256 does not match")
 	}
@@ -572,7 +577,7 @@ func (r *Runtime) applyPatch(rootPath string, req protocol.PatchRequest) (any, e
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.writeFile(rootPath, protocol.FileWriteRequest{Path: path, Content: content, ExpectedSHA256: originalSHA256, CreateParents: false})
+	_, err = r.writeFile(ctx, rootPath, protocol.FileWriteRequest{Path: path, Content: content, ExpectedSHA256: originalSHA256, CreateParents: false})
 	if err != nil {
 		return nil, err
 	}
@@ -580,6 +585,8 @@ func (r *Runtime) applyPatch(rootPath string, req protocol.PatchRequest) (any, e
 }
 
 func (r *Runtime) createDirectory(rootPath, path string) (any, error) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	root, err := openRoot(rootPath)
 	if err != nil {
 		return nil, err
@@ -595,130 +602,14 @@ func (r *Runtime) createDirectory(rootPath, path string) (any, error) {
 	return map[string]any{"path": path}, nil
 }
 
-func (r *Runtime) copyPath(rootPath string, req protocol.MoveCopyRequest) (any, error) {
-	root, err := openRoot(rootPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	source, err := cleanRelative(req.Source)
-	if err != nil {
-		return nil, err
-	}
-	target, err := cleanRelative(req.Target)
-	if err != nil || target == "." {
-		return nil, errors.New("invalid target path")
-	}
-	info, err := root.Stat(source)
-	if err != nil {
-		return nil, err
-	}
-	// Refuse to copy a directory into itself. Apart from being surprising to
-	// callers, doing so would make a walk observe the files being created and
-	// could grow without bound.
-	samePath, relErr := filepath.Rel(source, target)
-	if (relErr == nil && samePath == ".") || (info.IsDir() && pathIsDescendant(target, source)) {
-		return nil, errors.New("target is inside source directory")
-	}
-	// Root.Lstat lets us fail closed for symbolic links instead of copying a
-	// link whose target may be outside the configured mount.
-	lstat, err := root.Lstat(source)
-	if err != nil {
-		return nil, err
-	}
-	if lstat.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("symbolic-link copy is not supported")
-	}
-	if info.IsDir() {
-		if err := copyDirectory(root, source, target, lstat.Mode().Perm()); err != nil {
-			return nil, err
-		}
-		return map[string]any{"source": req.Source, "target": req.Target, "directory": true}, nil
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("only regular files and directories can be copied")
-	}
-	if err := copyRegularFile(root, source, target, lstat.Mode().Perm()); err != nil {
-		return nil, err
-	}
-	return map[string]any{"source": req.Source, "target": req.Target, "size": info.Size()}, nil
-}
-
 func pathIsDescendant(path, parent string) bool {
 	rel, err := filepath.Rel(parent, path)
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-func copyDirectory(root *os.Root, source, target string, mode os.FileMode) error {
-	if mode == 0 {
-		mode = 0o755
-	}
-	if err := root.MkdirAll(target, mode); err != nil {
-		return err
-	}
-	return fs.WalkDir(root.FS(), filepath.ToSlash(source), func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		entryInfo, err := root.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if entryInfo.Mode()&os.ModeSymlink != 0 {
-			return errors.New("symbolic-link copy is not supported")
-		}
-		rel, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		destination := target
-		if rel != "." {
-			destination = filepath.Join(target, rel)
-		}
-		if entry.IsDir() {
-			return root.MkdirAll(destination, entryInfo.Mode().Perm())
-		}
-		if !entryInfo.Mode().IsRegular() {
-			return errors.New("only regular files and directories can be copied")
-		}
-		return copyRegularFile(root, path, destination, entryInfo.Mode().Perm())
-	})
-}
-
-func copyRegularFile(root *os.Root, source, target string, mode os.FileMode) error {
-	if mode == 0 {
-		mode = 0o644
-	}
-	src, err := root.Open(source)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	parent := filepath.Dir(target)
-	if parent == "." {
-		parent = "."
-	}
-	parentRoot, err := root.OpenRoot(parent)
-	if err != nil {
-		return err
-	}
-	defer parentRoot.Close()
-	dst, err := parentRoot.OpenFile(filepath.Base(target), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		return err
-	}
-	if err := dst.Sync(); err != nil {
-		_ = dst.Close()
-		return err
-	}
-	return dst.Close()
-}
-
 func (r *Runtime) movePath(rootPath string, req protocol.MoveCopyRequest) (any, error) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	root, err := openRoot(rootPath)
 	if err != nil {
 		return nil, err
@@ -739,6 +630,8 @@ func (r *Runtime) movePath(rootPath string, req protocol.MoveCopyRequest) (any, 
 }
 
 func (r *Runtime) deletePath(rootPath, path string) (any, error) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	root, err := openRoot(rootPath)
 	if err != nil {
 		return nil, err
@@ -752,85 +645,6 @@ func (r *Runtime) deletePath(rootPath, path string) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"path": path}, nil
-}
-
-func (r *Runtime) searchFiles(rootPath string, req protocol.SearchRequest) (any, error) {
-	root, err := openRoot(rootPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	base, err := cleanRelative(req.Path)
-	if err != nil {
-		return nil, err
-	}
-	if req.MaxResults <= 0 || req.MaxResults > 500 {
-		req.MaxResults = 100
-	}
-	var matcher *regexp.Regexp
-	if req.Regex {
-		pattern := req.Query
-		if !req.CaseSensitive {
-			pattern = "(?i)" + pattern
-		}
-		matcher, err = regexp.Compile(pattern)
-		if err != nil {
-			return nil, err
-		}
-	}
-	type match struct {
-		Path string `json:"path"`
-		Line int    `json:"line"`
-		Text string `json:"text"`
-	}
-	var matches []match
-	err = fs.WalkDir(root.FS(), filepath.ToSlash(base), func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if entry.IsDir() || len(matches) >= req.MaxResults {
-			return nil
-		}
-		rel := filepath.ToSlash(path)
-		if req.Glob != "" {
-			ok, globErr := filepath.Match(req.Glob, rel)
-			if globErr != nil {
-				return globErr
-			}
-			if !ok {
-				return nil
-			}
-		}
-		data, readErr := root.ReadFile(path)
-		if readErr != nil || bytes.IndexByte(data, 0) >= 0 || len(data) > 4<<20 {
-			return nil
-		}
-		for i, line := range strings.Split(string(data), "\n") {
-			candidate := line
-			query := req.Query
-			if !req.CaseSensitive && !req.Regex {
-				candidate = strings.ToLower(candidate)
-				query = strings.ToLower(query)
-			}
-			matched := false
-			if matcher != nil {
-				matched = matcher.MatchString(line)
-			} else {
-				matched = strings.Contains(candidate, query)
-			}
-			if matched {
-				matches = append(matches, match{Path: rel, Line: i + 1, Text: line})
-				if len(matches) >= req.MaxResults {
-					break
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"matches": matches, "truncated": len(matches) >= req.MaxResults}, nil
 }
 
 func (r *Runtime) runCommand(ctx context.Context, rootPath string, req protocol.RunCommandRequest) (*protocol.CommandResult, error) {
@@ -889,7 +703,7 @@ func (r *Runtime) runCommand(ctx context.Context, rootPath string, req protocol.
 		killProcessGroup(cmd)
 		err = <-waitDone
 	}
-	result := &protocol.CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), Truncated: stdout.truncated || stderr.truncated}
+	result := &protocol.CommandResult{Stdout: stdout.data.String(), Stderr: stderr.data.String(), Truncated: stdout.truncated || stderr.truncated}
 	if timedOut {
 		result.TimedOut = true
 		result.ExitCode = -1
@@ -1006,20 +820,17 @@ func (r *Runtime) startProcess(projectID, mountID, rootPath string, req protocol
 	id := "proc_" + uuid.NewString()
 	stdout := &ringBuffer{}
 	stderr := &ringBuffer{}
-	cmdStdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return protocol.ProcessInfo{}, err
-	}
-	cmdStderr, err := cmd.StderrPipe()
-	if err != nil {
-		return protocol.ProcessInfo{}, err
-	}
+	// Wait drains both writers before publishing the process exit. Bound the
+	// wait for open descriptors inherited by descendants of an exited shell.
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = 2 * time.Second
 	cleanup, err := startShellCommand(cmd)
 	if err != nil {
 		return protocol.ProcessInfo{}, err
 	}
 	started := time.Now().UTC()
-	process := &managedProcess{info: protocol.ProcessInfo{ID: id, ProjectID: projectID, MountID: mountID, Command: req.Command, PID: cmd.Process.Pid, Port: port, StartedAt: started, Running: true}, cmd: cmd, stdout: stdout, stderr: stderr, done: make(chan struct{}), startedAt: started, port: port}
+	receipt := protocol.ProcessInfo{ID: id, ProjectID: projectID, MountID: mountID, Command: req.Command, PID: cmd.Process.Pid, Port: port, StartedAt: started, Running: true}
+	process := &managedProcess{info: receipt, cmd: cmd, stdout: stdout, stderr: stderr, done: make(chan struct{})}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -1031,25 +842,38 @@ func (r *Runtime) startProcess(projectID, mountID, rootPath string, req protocol
 	r.processes[id] = process
 	r.mu.Unlock()
 	releaseSlot = false
-	go copyToRing(stdout, cmdStdout)
-	go copyToRing(stderr, cmdStderr)
 	go func() {
-		err := cmd.Wait()
+		if err := cmd.Wait(); errors.Is(err, exec.ErrWaitDelay) {
+			killProcessGroup(cmd)
+		}
 		cleanup()
+		finished := time.Now().UTC()
+		exitCode := -1
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		r.mu.Lock()
 		process.mu.Lock()
 		process.info.Running = false
-		if err != nil {
-			process.info.Command = req.Command
-		}
+		process.info.FinishedAt = &finished
+		process.info.ExitCode = &exitCode
+		process.cmd = nil
 		process.mu.Unlock()
-		r.mu.Lock()
-		if r.running > 0 {
-			r.running--
+		r.running--
+		if !r.closed {
+			retained := cap(stdout.data) + cap(stderr.data)
+			r.completed = append(r.completed, completedProcess{id: id, finished: finished, retained: retained})
+			r.historyBytes += retained
+			r.pruneHistoryLocked(finished)
 		}
-		r.mu.Unlock()
 		close(process.done)
+		r.mu.Unlock()
+		select {
+		case r.processChanged <- struct{}{}:
+		default:
+		}
 	}()
-	return process.info, nil
+	return receipt, nil
 }
 
 func setEnv(env []string, key, value string) []string {
@@ -1085,7 +909,7 @@ func allocatePort() (int, error) {
 func (r *Runtime) listProcesses(projectID, mountID string) []protocol.ProcessInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var out []protocol.ProcessInfo
+	out := make([]protocol.ProcessInfo, 0)
 	for _, p := range r.processes {
 		p.mu.RLock()
 		info := p.info
@@ -1114,15 +938,27 @@ func (r *Runtime) readProcessOutput(projectID, mountID string, req protocol.Proc
 	if req.Limit <= 0 || req.Limit > MaxLogBytes {
 		req.Limit = 128 << 10
 	}
+	stream := strings.ToLower(req.Stream)
 	buffer := p.stdout
-	if strings.EqualFold(req.Stream, "stderr") {
+	switch stream {
+	case "", "stdout":
+		stream = "stdout"
+	case "stderr":
 		buffer = p.stderr
+	default:
+		return nil, errors.New("stream must be stdout or stderr")
 	}
-	data, next, truncated := buffer.read(req.Cursor, req.Limit)
+	// A final result must include all log writes preceding the exit.
 	p.mu.RLock()
-	running := p.info.Running
+	state := p.info
 	p.mu.RUnlock()
-	return map[string]any{"process_id": req.ProcessID, "stream": req.Stream, "cursor": req.Cursor, "next_cursor": next, "content": string(data), "truncated": truncated, "running": running}, nil
+	data, next, first, more := buffer.read(req.Cursor, req.Limit)
+	out := map[string]any{"process_id": req.ProcessID, "stream": stream, "cursor": req.Cursor, "first_available_cursor": first, "next_cursor": next, "content": string(data), "has_more": more, "truncated": req.Cursor < first || more, "running": state.Running}
+	if state.ExitCode != nil {
+		out["exit_code"] = *state.ExitCode
+		out["finished_at"] = state.FinishedAt
+	}
+	return out, nil
 }
 
 func (r *Runtime) stopProcess(projectID, mountID, id string) (any, error) {
@@ -1135,52 +971,52 @@ func (r *Runtime) stopProcess(projectID, mountID, id string) (any, error) {
 	p.mu.RLock()
 	valid := (projectID == "" || p.info.ProjectID == projectID) && (mountID == "" || p.info.MountID == mountID)
 	running := p.info.Running
+	cmd := p.cmd
 	p.mu.RUnlock()
 	if !valid {
 		return nil, errors.New("process not found")
 	}
 	if running {
-		killProcessGroup(p.cmd)
+		killProcessGroup(cmd)
 		select {
 		case <-p.done:
 		case <-time.After(2 * time.Second):
+			return nil, errors.New("stop requested; process exit is not yet confirmed")
 		}
 	}
 	return map[string]any{"process_id": id, "stopped": true}, nil
 }
 
+// Preserve the original path on the wire, including literal percent signs.
+// For the second decoded path check only dot and slash characters matter.
+var escapedPathSeparators = strings.NewReplacer("%2E", ".", "%2e", ".", "%2F", "/", "%2f", "/", "%5C", "\\", "%5c", "\\")
+
 func (r *Runtime) httpFetch(ctx context.Context, projectID, mountID string, req protocol.HTTPFetchRequest) (*protocol.HTTPResult, error) {
-	r.mu.RLock()
-	p := r.processes[req.ProcessID]
-	r.mu.RUnlock()
-	if p == nil {
-		return nil, errors.New("process not found")
+	port, err := r.TunnelTarget(projectID, mountID, req.ProcessID)
+	if err != nil {
+		return nil, err
 	}
-	p.mu.RLock()
-	valid := p.info.ProjectID == projectID && p.info.MountID == mountID && p.info.Port > 0 && p.info.Running
-	port := p.info.Port
-	p.mu.RUnlock()
-	if !valid {
-		return nil, errors.New("process not found")
+	limit := MaxHTTPBytes
+	if req.MaxBytes != nil {
+		limit = *req.MaxBytes
+		if limit < 1 || limit > MaxHTTPBytes {
+			return nil, fmt.Errorf("max_bytes must be between 1 and %d", MaxHTTPBytes)
+		}
 	}
 	path := req.Path
 	if path == "" {
 		path = "/"
 	}
-	decodedPath := path
-	for i := 0; i < 2; i++ {
-		unescaped, unescapeErr := url.PathUnescape(decodedPath)
-		if unescapeErr != nil {
-			return nil, errors.New("invalid local HTTP path")
-		}
-		if unescaped == decodedPath {
-			break
-		}
-		decodedPath = unescaped
-	}
-	if !strings.HasPrefix(decodedPath, "/") || strings.Contains(decodedPath, "\\") || pathHasDotDot(decodedPath) {
+	u, err := url.ParseRequestURI(path)
+	if err != nil || !strings.HasPrefix(path, "/") || strings.Contains(path, "#") {
 		return nil, errors.New("invalid local HTTP path")
 	}
+	decodedPath := escapedPathSeparators.Replace(u.Path)
+	if strings.Contains(decodedPath, "\\") || pathHasDotDot(decodedPath) {
+		return nil, errors.New("invalid local HTTP path")
+	}
+	u.Scheme = "http"
+	u.Host = fmt.Sprintf("127.0.0.1:%d", port)
 	method := strings.ToUpper(req.Method)
 	if method == "" {
 		method = http.MethodGet
@@ -1188,7 +1024,7 @@ func (r *Runtime) httpFetch(ctx context.Context, projectID, mountID string, req 
 	if method != http.MethodGet && method != http.MethodHead {
 		return nil, errors.New("only GET and HEAD are supported")
 	}
-	request, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), nil)
+	request, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1204,26 +1040,45 @@ func (r *Runtime) httpFetch(ctx context.Context, projectID, mountID string, req 
 		return nil, err
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxHTTPBytes+1))
+	// Read enough lookahead to identify a character crossing the byte limit.
+	data, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+utf8.UTFMax-1))
 	if err != nil {
 		return nil, err
 	}
-	truncated := len(data) > MaxHTTPBytes
-	if truncated {
-		data = data[:MaxHTTPBytes]
+	result := &protocol.HTTPResult{
+		StatusCode: response.StatusCode,
+		Headers:    make(map[string]string),
+		Truncated:  len(data) > limit,
 	}
-	headers := make(map[string]string)
 	for key, values := range response.Header {
 		if len(values) > 0 {
-			headers[key] = values[0]
+			result.Headers[key] = values[0]
+		}
+		if len(values) > 1 {
+			if result.HeaderValues == nil {
+				result.HeaderValues = make(map[string][]string)
+			}
+			result.HeaderValues[key] = values
 		}
 	}
-	result := &protocol.HTTPResult{StatusCode: response.StatusCode, Headers: headers, Truncated: truncated, Encoding: "utf8"}
-	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		result.Encoding = "base64"
-		result.Content = base64.StdEncoding.EncodeToString(data)
+	body := data[:min(len(data), limit)]
+	text := body
+	if result.Truncated {
+		for start := max(0, limit-utf8.UTFMax+1); start < limit; start++ {
+			if _, size := utf8.DecodeRune(data[start:]); start+size > limit {
+				text = body[:start]
+				break
+			}
+		}
+	}
+	if bytes.IndexByte(text, 0) < 0 && utf8.Valid(text) {
+		result.Encoding = "utf8"
+		result.Content = string(text)
+		result.ReturnedBytes = len(text)
 	} else {
-		result.Content = string(data)
+		result.Encoding = "base64"
+		result.Content = base64.StdEncoding.EncodeToString(body)
+		result.ReturnedBytes = len(body)
 	}
 	return result, nil
 }
@@ -1237,67 +1092,24 @@ func pathHasDotDot(path string) bool {
 	return false
 }
 
-func copyToRing(buffer *ringBuffer, reader io.Reader) {
-	_, _ = io.Copy(buffer, bufio.NewReader(reader))
-	buffer.mu.Lock()
-	buffer.closed = true
-	buffer.mu.Unlock()
-}
-
-func (b *ringBuffer) Write(data []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(data) >= MaxLogBytes {
-		b.data = append([]byte(nil), data[len(data)-MaxLogBytes:]...)
-		b.start += uint64(len(data) - MaxLogBytes)
-		return len(data), nil
-	}
-	b.data = append(b.data, data...)
-	if len(b.data) > MaxLogBytes {
-		drop := len(b.data) - MaxLogBytes
-		b.data = append([]byte(nil), b.data[drop:]...)
-		b.start += uint64(drop)
-	}
-	return len(data), nil
-}
-
-func (b *ringBuffer) read(cursor uint64, limit int) ([]byte, uint64, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	lost := cursor < b.start
-	if cursor < b.start {
-		cursor = b.start
-	}
-	pos := int(cursor - b.start)
-	if pos > len(b.data) {
-		pos = len(b.data)
-	}
-	end := pos + limit
-	truncated := lost || end < len(b.data)
-	if end > len(b.data) {
-		end = len(b.data)
-	}
-	return append([]byte(nil), b.data[pos:end]...), b.start + uint64(end), truncated
-}
-
 type limitedBuffer struct {
-	bytes.Buffer
+	data      bytes.Buffer
 	limit     int
 	truncated bool
 }
 
 func (b *limitedBuffer) Write(data []byte) (int, error) {
-	remaining := b.limit - b.Len()
+	remaining := b.limit - b.data.Len()
 	if remaining <= 0 {
 		b.truncated = true
 		return len(data), nil
 	}
 	if len(data) > remaining {
-		_, _ = b.Buffer.Write(data[:remaining])
+		_, _ = b.data.Write(data[:remaining])
 		b.truncated = true
 		return len(data), nil
 	}
-	return b.Buffer.Write(data)
+	return b.data.Write(data)
 }
 
 func sha256String(data []byte) string {

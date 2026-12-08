@@ -8,11 +8,16 @@ import (
 	"os/exec"
 )
 
-func shellCommand(ctx context.Context, command string) *exec.Cmd {
+func commandShell() string {
 	shell := os.Getenv("SHELL")
 	if shell == "" {
 		shell = "sh"
 	}
+	return shell
+}
+
+func shellCommand(ctx context.Context, command string) *exec.Cmd {
+	shell := commandShell()
 	return exec.CommandContext(ctx, shell, "-lc", command)
 }
 

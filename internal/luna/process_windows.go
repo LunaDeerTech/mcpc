@@ -16,11 +16,16 @@ import (
 
 // Use cmd.exe's raw command line: Go's normal argument quoting follows the
 // Microsoft C runtime rules, which cmd.exe does not use for /C commands.
-func shellCommand(ctx context.Context, command string) *exec.Cmd {
+func commandShell() string {
 	shell := os.Getenv("COMSPEC")
 	if shell == "" {
 		shell = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
 	}
+	return shell
+}
+
+func shellCommand(ctx context.Context, command string) *exec.Cmd {
+	shell := commandShell()
 	cmd := exec.CommandContext(ctx, shell)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_SUSPENDED, CmdLine: syscall.EscapeArg(shell) + ` /D /S /C "` + command + `"`}
 	return cmd

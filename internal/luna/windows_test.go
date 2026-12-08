@@ -191,7 +191,7 @@ func TestWindowsCopyRejectsSamePathWithDifferentCase(t *testing.T) {
 	}
 	r := NewRuntime()
 	defer r.Close()
-	if _, err := r.copyPath(root, protocol.MoveCopyRequest{Source: "source.txt", Target: "SOURCE.TXT"}); err == nil {
+	if _, err := r.copyPath(t.Context(), root, protocol.MoveCopyRequest{Source: "source.txt", Target: "SOURCE.TXT"}); err == nil {
 		t.Fatal("copy onto same Windows file was accepted")
 	}
 	data, err := os.ReadFile(filepath.Join(root, "source.txt"))

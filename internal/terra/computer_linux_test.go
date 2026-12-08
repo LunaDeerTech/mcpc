@@ -79,6 +79,18 @@ func TestComputerMCPRealLunaXvfb(t *testing.T) {
 	if err := xproto.MapWindowChecked(observer, window).Check(); err != nil {
 		t.Fatal(err)
 	}
+	// One blue pixel in an otherwise red window lets us test an offset crop
+	// against a physical desktop location, not just its resulting dimensions.
+	gc, err := xproto.NewGcontextId(observer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.CreateGCChecked(observer, gc, xproto.Drawable(window), xproto.GcForeground, []uint32{0x0000ff}).Check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.PolyFillRectangleChecked(observer, xproto.Drawable(window), gc, []xproto.Rectangle{{X: 42, Y: 57, Width: 1, Height: 1}}).Check(); err != nil {
+		t.Fatal(err)
+	}
 	if err := xproto.SetInputFocusChecked(observer, xproto.InputFocusPointerRoot, window, xproto.TimeCurrentTime).Check(); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +140,131 @@ func TestComputerMCPRealLunaXvfb(t *testing.T) {
 		}
 	})
 
+	session, mountID := startDesktopMCP(t, ctx)
+	desktops := callComputerTestTool(t, session, "list_computers", map[string]any{}, "")
+	listing, err := json.Marshal(desktops.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var discovery struct {
+		Computers []struct {
+			MountID          string `json:"mount_id"`
+			ScreenshotRegion bool   `json:"supports_screenshot_region"`
+			ActionScreenshot bool   `json:"supports_action_screenshot"`
+		} `json:"computers"`
+	}
+	if err := json.Unmarshal(listing, &discovery); err != nil || len(discovery.Computers) != 1 || discovery.Computers[0].MountID != mountID || !discovery.Computers[0].ScreenshotRegion || !discovery.Computers[0].ActionScreenshot {
+		t.Fatalf("real Luna did not advertise available screenshot features: %s (%v)", listing, err)
+	}
+	status := callComputerTestTool(t, session, "computer_status", map[string]any{"mount_id": mountID}, "")
+	statusJSON, _ := json.Marshal(status.StructuredContent)
+	var availability struct {
+		Capture bool `json:"capture_available"`
+		Input   bool `json:"input_available"`
+		Width   int  `json:"width"`
+		Height  int  `json:"height"`
+	}
+	if err := json.Unmarshal(statusJSON, &availability); err != nil || !availability.Capture || !availability.Input || availability.Width != 320 || availability.Height != 240 {
+		t.Fatalf("real desktop status: %s (%v)", statusJSON, err)
+	}
+	decodeScreenshot := func(result *mcp.CallToolResult, size image.Point) image.Image {
+		t.Helper()
+		var frame image.Image
+		for _, content := range result.Content {
+			if imageContent, ok := content.(*mcp.ImageContent); ok {
+				if frame != nil {
+					t.Fatal("duplicate image in tool result")
+				}
+				img, _, err := image.Decode(bytes.NewReader(imageContent.Data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				frame = img
+			}
+		}
+		if frame == nil || frame.Bounds().Size() != size {
+			t.Fatalf("tool result must contain one %v screenshot", size)
+		}
+		return frame
+	}
+	screenshot := func(rect image.Rectangle) image.Image {
+		t.Helper()
+		args := map[string]any{"mount_id": mountID}
+		if !rect.Empty() {
+			args["region"] = map[string]int{"x": rect.Min.X, "y": rect.Min.Y, "width": rect.Dx(), "height": rect.Dy()}
+		}
+		result := callComputerTestTool(t, session, "computer_screenshot", args, "")
+		raw, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var metadata struct {
+			OriginX         *int   `json:"origin_x"`
+			OriginY         *int   `json:"origin_y"`
+			Width           int    `json:"width"`
+			Height          int    `json:"height"`
+			CoordinateSpace string `json:"coordinate_space"`
+		}
+		if err := json.Unmarshal(raw, &metadata); err != nil {
+			t.Fatal(err)
+		}
+		if rect.Empty() {
+			rect = image.Rect(0, 0, 320, 240)
+		} else if metadata.OriginX == nil || *metadata.OriginX != rect.Min.X || metadata.OriginY == nil || *metadata.OriginY != rect.Min.Y {
+			t.Fatalf("incorrect screenshot origin for %v: %s", rect, raw)
+		}
+		if metadata.CoordinateSpace != "primary_display_pixels" || metadata.Width != rect.Dx() || metadata.Height != rect.Dy() {
+			t.Fatalf("incorrect screenshot metadata for %v: %s", rect, raw)
+		}
+		return decodeScreenshot(result, rect.Size())
+	}
+	red := color.RGBA{R: 255, A: 255}
+	if got := color.RGBAModel.Convert(screenshot(image.Rectangle{}).At(10, 10)); got != red {
+		t.Fatalf("initial desktop pixel: %v", got)
+	}
+	// A zero origin must survive JSON encoding as well.
+	screenshot(image.Rect(0, 0, 1, 1))
+	crop := screenshot(image.Rect(40, 56, 46, 60))
+	if color.RGBAModel.Convert(crop.At(2, 1)) != (color.RGBA{B: 255, A: 255}) || color.RGBAModel.Convert(crop.At(1, 1)) != red {
+		t.Fatalf("cropped pixels do not match desktop pixels (42,57) and (41,57)")
+	}
+	callComputerTestTool(t, session, "computer_screenshot", map[string]any{"mount_id": mountID, "region": map[string]int{"x": 319, "y": 239, "width": 2, "height": 2}}, "INVALID_ARGUMENT")
+	afterClick := callComputerTestTool(t, session, "computer_action", map[string]any{"mount_id": mountID, "action": "click", "x": 42, "y": 57, "return_screenshot": true}, "")
+	metadata, err := json.Marshal(afterClick.StructuredContent)
+	if err != nil || !bytes.Contains(metadata, []byte(`"completed":true`)) {
+		t.Fatalf("click with observation did not report completion: %s (%v)", metadata, err)
+	}
+	if got := color.RGBAModel.Convert(decodeScreenshot(afterClick, image.Pt(320, 240)).At(42, 57)); got != (color.RGBA{B: 255, A: 255}) {
+		t.Fatalf("click observation lost the desktop marker: %v", got)
+	}
+	select {
+	case event := <-events:
+		if event.err != nil || event.button != 1 {
+			t.Fatalf("real mouse event: %#v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("desktop application did not receive click")
+	}
+	pointer, err := xproto.QueryPointer(observer, screen.Root).Reply()
+	if err != nil || pointer.RootX != 42 || pointer.RootY != 57 || pointer.Mask&xproto.ButtonMask1 != 0 {
+		t.Fatalf("desktop mouse coordinates/release: %#v (%v)", pointer, err)
+	}
+	callComputerTestTool(t, session, "computer_action", map[string]any{"mount_id": mountID, "action": "type", "text": "你"}, "")
+	select {
+	case event := <-events:
+		if event.err != nil || event.key != xproto.Keysym(0x01000000|uint32('你')) {
+			t.Fatalf("real Unicode event: %#v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("desktop application did not receive Unicode input")
+	}
+	if got := color.RGBAModel.Convert(screenshot(image.Rectangle{}).At(10, 10)); got != (color.RGBA{G: 255, A: 255}) {
+		t.Fatalf("desktop pixel after input: %v", got)
+	}
+}
+
+func startDesktopMCP(t *testing.T, ctx context.Context) (*mcp.ClientSession, string) {
+	t.Helper()
 	server, project, mount, publicURL, private := newComputerTestServer(t)
 	luna := &lunaclient.Client{
 		ConfigPath: filepath.Join(t.TempDir(), "luna.json"), Version: "computer-integration-test",
@@ -171,56 +308,5 @@ func TestComputerMCPRealLunaXvfb(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = session.Close() })
-	status := callComputerTestTool(t, session, "computer_status", map[string]any{"mount_id": mount.ID}, "")
-	statusJSON, _ := json.Marshal(status.StructuredContent)
-	var availability struct {
-		Capture bool `json:"capture_available"`
-		Input   bool `json:"input_available"`
-		Width   int  `json:"width"`
-		Height  int  `json:"height"`
-	}
-	if err := json.Unmarshal(statusJSON, &availability); err != nil || !availability.Capture || !availability.Input || availability.Width != 320 || availability.Height != 240 {
-		t.Fatalf("real desktop status: %s (%v)", statusJSON, err)
-	}
-	screenshot := func(want color.RGBA) {
-		t.Helper()
-		result := callComputerTestTool(t, session, "computer_screenshot", map[string]any{"mount_id": mount.ID}, "")
-		for _, content := range result.Content {
-			if content, ok := content.(*mcp.ImageContent); ok {
-				img, _, err := image.Decode(bytes.NewReader(content.Data))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if img.Bounds().Dx() != 320 || img.Bounds().Dy() != 240 || color.RGBAModel.Convert(img.At(10, 10)) != want {
-					t.Fatalf("desktop screenshot bounds/pixel: %v / %v, wanted %v", img.Bounds(), img.At(10, 10), want)
-				}
-				return
-			}
-		}
-		t.Fatal("real desktop screenshot did not return MCP image")
-	}
-	screenshot(color.RGBA{R: 255, A: 255})
-	callComputerTestTool(t, session, "computer_action", map[string]any{"mount_id": mount.ID, "action": "click", "x": 42, "y": 57}, "")
-	select {
-	case event := <-events:
-		if event.err != nil || event.button != 1 {
-			t.Fatalf("real mouse event: %#v", event)
-		}
-	case <-ctx.Done():
-		t.Fatal("desktop application did not receive click")
-	}
-	pointer, err := xproto.QueryPointer(observer, screen.Root).Reply()
-	if err != nil || pointer.RootX != 42 || pointer.RootY != 57 || pointer.Mask&xproto.ButtonMask1 != 0 {
-		t.Fatalf("desktop mouse coordinates/release: %#v (%v)", pointer, err)
-	}
-	callComputerTestTool(t, session, "computer_action", map[string]any{"mount_id": mount.ID, "action": "type", "text": "你"}, "")
-	select {
-	case event := <-events:
-		if event.err != nil || event.key != xproto.Keysym(0x01000000|uint32('你')) {
-			t.Fatalf("real Unicode event: %#v", event)
-		}
-	case <-ctx.Done():
-		t.Fatal("desktop application did not receive Unicode input")
-	}
-	screenshot(color.RGBA{G: 255, A: 255})
+	return session, mount.ID
 }

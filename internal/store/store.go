@@ -61,6 +61,8 @@ type MCPTokenRecord struct {
 }
 
 type Mount struct {
+	LunaOS      string `json:"-"`
+	LunaRevoked bool   `json:"-"`
 	ID          string `json:"id"`
 	ProjectID   string `json:"project_id"`
 	LunaID      string `json:"luna_id"`
@@ -209,6 +211,14 @@ CREATE TABLE IF NOT EXISTS lunas (
   keep_awake_revision INTEGER NOT NULL DEFAULT 1
 );
 CREATE UNIQUE INDEX IF NOT EXISTS lunas_name_unique ON lunas (lower(name));
+CREATE TABLE IF NOT EXISTS luna_updates (
+  luna_id TEXT PRIMARY KEY REFERENCES lunas(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  target_version TEXT NOT NULL,
+  state TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  message TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS luna_enrollment_tokens (
   id TEXT PRIMARY KEY,
   luna_id TEXT NOT NULL REFERENCES lunas(id) ON DELETE CASCADE,
@@ -312,6 +322,7 @@ CREATE TABLE IF NOT EXISTS tunnels (
   request_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tunnels_project_idx ON tunnels(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS tunnels_open_luna_idx ON tunnels(luna_id) WHERE closed_at='';
 CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DESC);
 `)
 	if err != nil {
@@ -341,7 +352,11 @@ CREATE INDEX IF NOT EXISTS tunnels_mount_idx ON tunnels(mount_id, created_at DES
 	if err := s.migrateLunaKeepAwake(); err != nil {
 		return err
 	}
-	return s.migrateOAuthSettings()
+	if err := s.migrateOAuthSettings(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(13,?)`, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func (s *Store) migrateAuditEvents() error {
@@ -760,13 +775,28 @@ func (s *Store) TouchLuna(id string) error {
 
 func (s *Store) UpdateLunaRuntime(id, version, goos, arch string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.Exec(`UPDATE lunas SET
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`UPDATE lunas SET
 		version=CASE WHEN ?='' THEN version ELSE ? END,
 		os=CASE WHEN ?='' THEN os ELSE ? END,
 		arch=CASE WHEN ?='' THEN arch ELSE ? END,
 		last_seen=?
 		WHERE id=? AND revoked=0`, version, version, goos, goos, arch, arch, now, id)
-	return err
+	if err != nil {
+		return err
+	}
+	// This method is invoked only by an authenticated Hello, including when
+	// the administrator has closed the panel or Terra has restarted.
+	if _, err := tx.Exec(`UPDATE luna_updates SET state='succeeded',message=''
+		WHERE luna_id=? AND target_version=? AND state IN ('updating','unconfirmed')
+		AND EXISTS (SELECT 1 FROM lunas WHERE id=? AND revoked=0)`, id, version, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RenameLuna(id, name string) error {
@@ -1003,7 +1033,7 @@ func (s *Store) GetMount(id string) (*Mount, error) {
 func (s *Store) GetMountContext(ctx context.Context, id string) (*Mount, error) {
 	var m Mount
 	var r, w, x, h, t, c int
-	err := s.db.QueryRowContext(ctx, `SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c)
+	err := s.db.QueryRowContext(ctx, `SELECT m.id,m.project_id,m.luna_id,l.name,l.os,l.revoked,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.id=?`, id).Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.LunaOS, &m.LunaRevoked, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c)
 	if err != nil {
 		return nil, err
 	}
@@ -1019,7 +1049,7 @@ func (s *Store) ListMounts(projectID string) ([]Mount, error) {
 }
 
 func (s *Store) ListMountsContext(ctx context.Context, projectID string) ([]Mount, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.project_id,m.luna_id,l.name,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.project_id,m.luna_id,l.name,l.os,l.revoked,m.alias,m.description,m.path,m.can_read,m.can_write,m.can_exec,m.can_http,m.can_tunnel,m.can_computer FROM project_mounts m JOIN lunas l ON l.id=m.luna_id WHERE m.project_id=? ORDER BY lower(l.name),m.path`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -1028,7 +1058,7 @@ func (s *Store) ListMountsContext(ctx context.Context, projectID string) ([]Moun
 	for rows.Next() {
 		var m Mount
 		var r, w, x, h, t, c int
-		if err := rows.Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c); err != nil {
+		if err := rows.Scan(&m.ID, &m.ProjectID, &m.LunaID, &m.LunaName, &m.LunaOS, &m.LunaRevoked, &m.Alias, &m.Description, &m.Path, &r, &w, &x, &h, &t, &c); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(m.Alias) == "" {

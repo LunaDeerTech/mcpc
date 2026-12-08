@@ -17,6 +17,7 @@ const (
 	TypeCancel            = "cancel"
 	TypeProcessSnapshot   = "process_snapshot"
 	TypeTunnelOpen        = "tunnel_open"
+	TypeTunnelOpenFailed  = "tunnel_open_failed"
 	TypeKeepAwakeSettings = "keep_awake_settings"
 	TypeKeepAwakeStatus   = "keep_awake_status"
 )
@@ -31,15 +32,18 @@ type Envelope struct {
 }
 
 type Hello struct {
-	LunaID       string           `json:"luna_id"`
-	Name         string           `json:"name"`
-	Version      string           `json:"version"`
-	OS           string           `json:"os"`
-	Arch         string           `json:"arch"`
-	Capabilities []string         `json:"capabilities,omitempty"`
-	Mounts       []Mount          `json:"mounts,omitempty"`
-	Processes    []ProcessInfo    `json:"processes,omitempty"`
-	KeepAwake    *KeepAwakeStatus `json:"keep_awake,omitempty"`
+	Shell                   string             `json:"shell,omitempty"`
+	LunaID                  string             `json:"luna_id"`
+	Name                    string             `json:"name"`
+	Version                 string             `json:"version"`
+	OS                      string             `json:"os"`
+	Arch                    string             `json:"arch"`
+	Capabilities            []string           `json:"capabilities,omitempty"`
+	Mounts                  []Mount            `json:"mounts,omitempty"`
+	Processes               []ProcessInfo      `json:"processes,omitempty"`
+	KeepAwake               *KeepAwakeStatus   `json:"keep_awake,omitempty"`
+	UpdateFailure           *LunaUpdateFailure `json:"update_failure,omitempty"`
+	UpdateUnavailableReason string             `json:"update_unavailable_reason,omitempty"`
 }
 
 // KeepAwakeSettings is Terra's persisted device policy. It is sent on the
@@ -86,14 +90,16 @@ type Chunk struct {
 }
 
 type ProcessInfo struct {
-	ID        string    `json:"id"`
-	ProjectID string    `json:"project_id"`
-	MountID   string    `json:"mount_id"`
-	Command   string    `json:"command"`
-	PID       int       `json:"pid"`
-	Port      int       `json:"port,omitempty"`
-	StartedAt time.Time `json:"started_at"`
-	Running   bool      `json:"running"`
+	ID         string     `json:"id"`
+	ProjectID  string     `json:"project_id"`
+	MountID    string     `json:"mount_id"`
+	Command    string     `json:"command"`
+	PID        int        `json:"pid"`
+	Port       int        `json:"port,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	Running    bool       `json:"running"`
+	ExitCode   *int       `json:"exit_code,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
 type RunCommandRequest struct {
@@ -121,6 +127,16 @@ type StopProcessRequest struct {
 	ProcessID string `json:"process_id"`
 }
 
+const (
+	TunnelTargetGone  = "target_gone"
+	TunnelUnavailable = "unavailable"
+)
+
+type TunnelOpenFailure struct {
+	Token  string `json:"token"`
+	Reason string `json:"reason"`
+}
+
 type TunnelOpen struct {
 	ProjectID string `json:"project_id"`
 	MountID   string `json:"mount_id"`
@@ -128,7 +144,11 @@ type TunnelOpen struct {
 	Token     string `json:"token"`
 }
 
+const HTTPFetchMaxBytesCapability = "http_fetch_max_bytes"
+const MaxHTTPFetchBytes = 2 << 20
+
 type HTTPFetchRequest struct {
+	MaxBytes  *int              `json:"max_bytes,omitempty"`
 	ProcessID string            `json:"process_id"`
 	Path      string            `json:"path"`
 	Headers   map[string]string `json:"headers,omitempty"`
@@ -136,9 +156,10 @@ type HTTPFetchRequest struct {
 }
 
 type FileReadRequest struct {
-	Path   string `json:"path"`
-	Offset int64  `json:"offset,omitempty"`
-	Limit  int64  `json:"limit,omitempty"`
+	OmitSHA256 bool   `json:"omit_sha256,omitempty"`
+	Path       string `json:"path"`
+	Offset     int64  `json:"offset,omitempty"`
+	Limit      int64  `json:"limit,omitempty"`
 }
 
 type FileWriteRequest struct {
@@ -170,15 +191,17 @@ type SearchRequest struct {
 	Regex         bool   `json:"regex,omitempty"`
 	CaseSensitive bool   `json:"case_sensitive,omitempty"`
 	MaxResults    int    `json:"max_results,omitempty"`
+	Cursor        string `json:"cursor,omitempty"`
 }
 
 type FileResult struct {
-	Path      string `json:"path"`
-	Encoding  string `json:"encoding"`
-	Content   string `json:"content"`
-	SHA256    string `json:"sha256"`
-	Size      int64  `json:"size"`
-	Truncated bool   `json:"truncated,omitempty"`
+	Path       string `json:"path"`
+	Encoding   string `json:"encoding"`
+	Content    string `json:"content"`
+	SHA256     string `json:"sha256,omitempty"`
+	NextOffset int64  `json:"next_offset,omitempty"`
+	Size       int64  `json:"size"`
+	Truncated  bool   `json:"truncated,omitempty"`
 }
 
 type CommandResult struct {
@@ -190,9 +213,13 @@ type CommandResult struct {
 }
 
 type HTTPResult struct {
-	StatusCode int               `json:"status_code"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Content    string            `json:"content"`
-	Encoding   string            `json:"encoding"`
-	Truncated  bool              `json:"truncated,omitempty"`
+	ReturnedBytes int `json:"returned_bytes"`
+	// HeaderValues contains all values for repeated response headers. Headers
+	// keeps its original first-value representation for existing callers.
+	HeaderValues map[string][]string `json:"header_values,omitempty"`
+	StatusCode   int                 `json:"status_code"`
+	Headers      map[string]string   `json:"headers,omitempty"`
+	Content      string              `json:"content"`
+	Encoding     string              `json:"encoding"`
+	Truncated    bool                `json:"truncated,omitempty"`
 }

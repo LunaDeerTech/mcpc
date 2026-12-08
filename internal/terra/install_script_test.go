@@ -21,7 +21,7 @@ func TestInstallScriptLifecycleOutputAndSafety(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	binDir := filepath.Join(root, "fake-bin")
-	installDir := filepath.Join(home, ".local", "bin")
+	installDir := filepath.Join(home, "Luna $5% \"bin\"")
 	configDir := filepath.Join(home, ".config", "mcpc-luna")
 	artifactPath := filepath.Join(root, "artifact")
 	manifestPath := filepath.Join(root, "SHA256SUMS")
@@ -74,6 +74,18 @@ if [ "${TEST_SYSTEMCTL_FAIL_DAEMON:-0}" = "1" ] && [ "$*" = "--user daemon-reloa
 fi
 exit 0
 `)
+
+	lingerMarker := filepath.Join(root, "linger")
+	writeExecutable("loginctl", `#!/bin/sh
+case "$1" in
+  show-user)
+    if test -f "$TEST_LINGER"; then echo yes; else echo no; fi ;;
+  --no-ask-password)
+    test "$2" = enable-linger && test "$3" = "$(id -u)" && test "$TEST_ALLOW_LINGER" = yes && touch "$TEST_LINGER" ;;
+  *) exit 1 ;;
+esac
+`)
+	allowLinger := "no"
 
 	writeArtifact := func(version string) {
 		t.Helper()
@@ -142,6 +154,8 @@ esac
 			"TEST_ARTIFACT="+artifactPath,
 			"TEST_MANIFEST="+manifestPath,
 			"TEST_SYSTEMCTL_LOG="+serviceLog,
+			"TEST_LINGER="+lingerMarker,
+			"TEST_ALLOW_LINGER="+allowLinger,
 			"FAKE_STATUS_COUNT_FILE="+statusCountFile,
 			fmt.Sprintf("TEST_STATUS_UNKNOWN_COUNT=%d", statusUnknownCount),
 		)
@@ -171,6 +185,7 @@ esac
 		"mcpc-luna.service is running",
 		"[6/6] Installation complete",
 		"Version: mcpc-luna 0.4.0",
+		"enabled at user login. Pre-login startup could not be confirmed.",
 		"Service: mcpc-luna.service (running)",
 	} {
 		if !strings.Contains(firstOutput, required) {
@@ -182,12 +197,18 @@ esac
 	}
 
 	writeArtifact("0.5.0")
+	unit, err := os.ReadFile(filepath.Join(home, ".config", "systemd", "user", "mcpc-luna.service"))
+	if err != nil || !strings.Contains(string(unit), `Luna $5%% \"bin\"/mcpc-luna" run --config "`) {
+		t.Fatalf("service command does not preserve special paths: %s, %v", unit, err)
+	}
+	allowLinger = "yes"
 	upgradeOutput, err := runInstaller()
 	if err != nil {
 		t.Fatalf("upgrade failed: %v\n%s", err, upgradeOutput)
 	}
 	for _, required := range []string{
 		"Upgrade: mcpc-luna 0.4.0 -> mcpc-luna 0.5.0",
+		"enabled before login (systemd user lingering)",
 		"Existing configuration found",
 		"Keeping existing Luna identity",
 		"Version: mcpc-luna 0.5.0",
@@ -373,7 +394,7 @@ func TestInstallScriptFallsBackWhenSystemdUserManagerIsUnavailable(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("legacy Luna process was not stopped by the installer")
 	}
-	if !strings.Contains(string(output), "Service mode: background") || !strings.Contains(string(output), "mcpc-luna background (running)") {
+	if !strings.Contains(string(output), "Service mode: background") || !strings.Contains(string(output), "mcpc-luna background (running)") || !strings.Contains(string(output), "Boot startup: not configured.") {
 		t.Fatalf("fallback mode was not reported:\n%s", output)
 	}
 	if _, err := os.Stat(filepath.Join(configDir, "config.json.started")); err != nil {

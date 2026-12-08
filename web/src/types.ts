@@ -17,6 +17,21 @@ export interface Luna {
   keep_awake?: KeepAwakeView;
 }
 
+export interface LunaUpdateView {
+  state:
+    | "unavailable"
+    | "ready"
+    | "current"
+    | "updating"
+    | "succeeded"
+    | "failed"
+    | "unconfirmed";
+  current_version: string;
+  target_version: string;
+  can_update: boolean;
+  message?: string;
+}
+
 export type KeepAwakeMode = "off" | "system" | "display";
 
 export interface KeepAwakeStatus {
@@ -145,6 +160,7 @@ export interface DirectoryEntry {
 }
 
 export interface DirectoryResult {
+  next_cursor?: string;
   path: string;
   canonical_mount_path?: string;
   entries: DirectoryEntry[];

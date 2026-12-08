@@ -6,6 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,5 +94,40 @@ func TestDarwinCanceledHelperRequest(t *testing.T) {
 	_, err := (&darwinBackend{}).call(ctx, nativeRequest{Operation: "status"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request: %v", err)
+	}
+}
+
+func TestDarwinDecodeCapture(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 2, 1))
+	src.SetRGBA(1, 0, color.RGBA{G: 255, A: 255})
+	var pngData bytes.Buffer
+	if err := png.Encode(&pngData, src); err != nil {
+		t.Fatal(err)
+	}
+	captured, err := decodeDarwinCapture(pngData.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if captured.Bounds() != src.Bounds() || color.RGBAModel.Convert(captured.At(1, 0)) != src.RGBAAt(1, 0) {
+		t.Fatal("raw PNG pixel data did not survive the helper transport")
+	}
+	if _, err := decodeDarwinCapture([]byte(`{"error":"permission denied"}`)); err == nil || err.Error() != "permission denied" {
+		t.Fatalf("missing helper diagnostic: %v", err)
+	}
+	if _, err := decodeDarwinCapture([]byte(`{}`)); err == nil {
+		t.Fatal("accepted helper response without screenshot")
+	}
+}
+
+func TestDarwinHelperOutputLimit(t *testing.T) {
+	output := &cappedBuffer{limit: 4}
+	// exec.Cmd copies from a pipe via io.Copy. This must enforce the limit
+	// even on the ReaderFrom path, before accumulating an oversized response.
+	pipe := struct{ io.Reader }{strings.NewReader("oversize")}
+	if _, err := io.Copy(output, pipe); err == nil || output.buf.Len() > output.limit {
+		t.Fatalf("helper pipe exceeded cap: err=%v size=%d", err, output.buf.Len())
+	}
+	if _, err := io.Copy(output, strings.NewReader("okay")); err != nil || output.buf.String() != "okay" {
+		t.Fatalf("valid output: %v", err)
 	}
 }

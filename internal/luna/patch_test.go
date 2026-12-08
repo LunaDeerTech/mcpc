@@ -146,7 +146,7 @@ func TestRuntimePatchAcceptsCRLFAndBarePatch(t *testing.T) {
 			}
 			patch = strings.ReplaceAll(patch+"\n", "\n", separator)
 			r := NewRuntime()
-			_, err := r.applyPatch(root, protocol.PatchRequest{Patch: patch})
+			_, err := r.applyPatch(t.Context(), root, protocol.PatchRequest{Patch: patch})
 			r.Close()
 			if err != nil {
 				t.Fatalf("separator=%q wrapped=%v: %v", separator, wrapped, err)

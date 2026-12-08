@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/png"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
@@ -34,7 +34,6 @@ type nativeRequest struct {
 }
 type nativeResponse struct {
 	Status *protocol.ComputerStatus `json:"status,omitempty"`
-	PNG    []byte                   `json:"png,omitempty"`
 	Error  string                   `json:"error,omitempty"`
 }
 
@@ -54,18 +53,29 @@ func (b *darwinBackend) Status(ctx context.Context) (protocol.ComputerStatus, er
 	return *response.Status, nil
 }
 func (b *darwinBackend) Screenshot(ctx context.Context) (image.Image, error) {
-	response, err := b.call(ctx, nativeRequest{Operation: "screenshot"})
+	output, err := b.runHelper(ctx, nativeRequest{Operation: "screenshot"})
 	if err != nil {
 		return nil, err
 	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(response.PNG))
+	return decodeDarwinCapture(output)
+}
+
+func decodeDarwinCapture(output []byte) (image.Image, error) {
+	// A successful capture is raw PNG. All helper diagnostics are JSON.
+	if len(output) > 0 && output[0] == '{' {
+		if _, err := decodeNativeResponse(output); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("macOS helper returned no screenshot")
+	}
+	config, err := png.DecodeConfig(bytes.NewReader(output))
 	if err != nil {
 		return nil, fmt.Errorf("decode macOS screenshot header: %w", err)
 	}
-	if config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 64<<20 {
-		return nil, errors.New("macOS screenshot exceeds the supported display size")
+	if err := validDimensions(config.Width, config.Height); err != nil {
+		return nil, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(response.PNG))
+	img, err := png.Decode(bytes.NewReader(output))
 	if err != nil {
 		return nil, fmt.Errorf("decode macOS screenshot: %w", err)
 	}
@@ -129,31 +139,44 @@ func extractHelper(cache string, helper []byte) (string, error) {
 // A helper can return a large PNG before Luna encodes its size-bounded MCP result.
 // Bound both streams independently to prevent an OS error from filling memory.
 type cappedBuffer struct {
-	bytes.Buffer
+	buf   bytes.Buffer
 	limit int
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if len(p) > b.limit-b.Len() {
+	if len(p) > b.limit-b.buf.Len() {
 		return 0, errors.New("macOS helper output exceeded limit")
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 func (b *darwinBackend) call(ctx context.Context, request nativeRequest) (nativeResponse, error) {
-	var response nativeResponse
+	output, err := b.runHelper(ctx, request)
+	if err != nil {
+		return nativeResponse{}, err
+	}
+	return decodeNativeResponse(output)
+}
+
+func (b *darwinBackend) runHelper(ctx context.Context, request nativeRequest) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	path, err := helperPath()
 	if err != nil {
-		return response, err
+		return nil, err
 	}
 	input, err := json.Marshal(request)
 	if err != nil {
-		return response, err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, path)
 	command.Stdin = bytes.NewReader(input)
-	stdout := &cappedBuffer{limit: 96 << 20}
+	stdout := &cappedBuffer{limit: 64 << 10}
+	if request.Operation == "screenshot" {
+		stdout.limit = 64 << 20 // native helper PNG encoding limit
+	}
 	stderr := &cappedBuffer{limit: 8 << 10}
 	command.Stdout, command.Stderr = stdout, stderr
 	// The native helper handles TERM by releasing held inputs before it exits.
@@ -161,12 +184,17 @@ func (b *darwinBackend) call(ctx context.Context, request nativeRequest) (native
 	command.WaitDelay = 2 * time.Second
 	err = command.Run()
 	if ctx.Err() != nil {
-		return response, ctx.Err()
+		return nil, ctx.Err()
 	}
 	if err != nil {
-		return response, fmt.Errorf("macOS computer helper: %w (%s)", err, stderr.String())
+		return nil, fmt.Errorf("macOS computer helper: %w (%s)", err, stderr.buf.String())
 	}
-	decoder := json.NewDecoder(&stdout.Buffer)
+	return stdout.buf.Bytes(), nil
+}
+
+func decodeNativeResponse(output []byte) (nativeResponse, error) {
+	var response nativeResponse
+	decoder := json.NewDecoder(bytes.NewReader(output))
 	if err := decoder.Decode(&response); err != nil {
 		return response, fmt.Errorf("decode macOS helper response: %w", err)
 	}

@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +136,7 @@ func TestComputerToolsSchemaPermissionsAndDiscovery(t *testing.T) {
 	if err := json.Unmarshal(schemaJSON, &schema); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"mount_id", "action", "x", "y", "to_x", "to_y", "button", "delta_x", "delta_y", "keys", "text"} {
+	for _, field := range []string{"mount_id", "action", "x", "y", "to_x", "to_y", "button", "delta_x", "delta_y", "keys", "text", "return_screenshot"} {
 		if schema.Properties[field] == nil {
 			t.Errorf("computer_action schema lost embedded field %s: %s", field, schemaJSON)
 		}
@@ -143,8 +145,21 @@ func TestComputerToolsSchemaPermissionsAndDiscovery(t *testing.T) {
 	for _, field := range schema.Required {
 		required[field] = true
 	}
-	if !required["mount_id"] || !required["action"] || required["x"] || required["text"] {
+	if !required["mount_id"] || !required["action"] || required["x"] || required["text"] || required["return_screenshot"] {
 		t.Fatalf("incorrect required action fields: %s", schemaJSON)
+	}
+	for field, want := range map[string][]string{
+		"action": {"click", "double_click", "drag", "key", "move", "scroll", "type"},
+		"button": {"left", "middle", "right"},
+	} {
+		var property struct{ Enum []string }
+		if err := json.Unmarshal(schema.Properties[field], &property); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(property.Enum)
+		if !slices.Equal(property.Enum, want) {
+			t.Errorf("%s enum: got %v, want %v", field, property.Enum, want)
+		}
 	}
 
 	defaultMount, err := s.store.AddMount(project.ID, mount.LunaID, "/files", true, true, true, true)
@@ -193,7 +208,9 @@ func TestComputerToolsSchemaPermissionsAndDiscovery(t *testing.T) {
 			args["action"] = "type"
 			args["text"] = "blocked"
 		}
-		callComputerTestTool(t, noScope, name, args, "PERMISSION_DENIED")
+		if _, err := noScope.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args}); err == nil {
+			t.Fatalf("unauthorized %s was registered", name)
+		}
 	}
 	callComputerTestTool(t, client, "computer_status", map[string]any{"mount_id": mount.ID}, "LUNA_OFFLINE")
 	oldLuna := connectTestAgent(t, s, publicURL, mount.LunaID, private)
@@ -362,7 +379,16 @@ func TestComputerMCPHTTPRoundTripAndRevocation(t *testing.T) {
 	if strings.Count(string(screenshot), encodedImage) != 1 {
 		t.Fatalf("image base64 must be encoded exactly once: %s", screenshot)
 	}
-	callTool("computer_action", map[string]any{"mount_id": mount.ID, "action": "type", "text": "你好 🌙"}, "")
+	// This agent supports full captures only. A regional capture must fail
+	// before dispatch so an older agent cannot accidentally send the full screen.
+	regionArgs := map[string]any{"mount_id": mount.ID, "region": map[string]int{"x": 0, "y": 0, "width": 1, "height": 1}}
+	callTool("computer_screenshot", regionArgs, "COMPUTER_UNSUPPORTED")
+	observeArgs := map[string]any{"mount_id": mount.ID, "action": "type", "text": "must not be typed", "return_screenshot": true}
+	callTool("computer_action", observeArgs, "COMPUTER_UNSUPPORTED")
+	plainAction := callTool("computer_action", map[string]any{"mount_id": mount.ID, "action": "type", "text": "你好 🌙"}, "")
+	if !bytes.Contains(plainAction, []byte(`"completed":true`)) || bytes.Contains(plainAction, []byte(`"type":"image"`)) {
+		t.Fatalf("plain action lost its original response: %s", plainAction)
+	}
 	for i := 0; i < 3; i++ {
 		select {
 		case request := <-requests:
@@ -383,7 +409,9 @@ func TestComputerMCPHTTPRoundTripAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	callTool("computer_action", map[string]any{"mount_id": mount.ID, "action": "type", "text": "revoked"}, "PERMISSION_DENIED")
+	callTool("computer_action", observeArgs, "PERMISSION_DENIED")
 	callTool("computer_screenshot", map[string]any{"mount_id": mount.ID}, "PERMISSION_DENIED")
+	callTool("computer_screenshot", regionArgs, "PERMISSION_DENIED")
 	discovery := callTool("list_computers", map[string]any{}, "")
 	if bytes.Contains(discovery, []byte(mount.ID)) {
 		t.Fatalf("revoked desktop remains discoverable: %s", discovery)
@@ -441,10 +469,129 @@ func TestComputerImageRejectsMalformedAgentResponses(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			shot := valid
 			test.mutate(&shot)
-			_, _, err := computerImageResult(shot)
+			_, _, err := computerImageResult(shot, nil)
 			if err == nil || !strings.Contains(err.Error(), "INVALID_RESPONSE") {
 				t.Fatalf("invalid screenshot was not rejected: %v", err)
 			}
 		})
+	}
+}
+
+func TestComputerImageRejectsTruncatedCapture(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 3))
+	for _, mime := range []string{"image/png", "image/jpeg"} {
+		t.Run(mime, func(t *testing.T) {
+			var buf bytes.Buffer
+			var err error
+			if mime == "image/png" {
+				err = png.Encode(&buf, img)
+			} else {
+				err = jpeg.Encode(&buf, img, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			shot := protocol.ComputerScreenshot{Data: buf.Bytes(), MIMEType: mime, Width: 2, Height: 3, CoordinateSpace: "primary_display_pixels"}
+			if _, _, err := computerImageResult(shot, nil); err != nil {
+				t.Fatalf("valid %s: %v", mime, err)
+			}
+			shot.Data = shot.Data[:len(shot.Data)-1]
+			if _, _, err := image.DecodeConfig(bytes.NewReader(shot.Data)); err != nil {
+				t.Fatalf("expected a valid header: %v", err)
+			}
+			if _, _, err := computerImageResult(shot, nil); err == nil {
+				t.Fatalf("accepted truncated %s", mime)
+			}
+		})
+	}
+}
+
+func TestComputerActionObservationMalformedImagePreservesReceipt(t *testing.T) {
+	raw := json.RawMessage(`{"screenshot":{"data":"not+base64!"},"completed":true,"action":"click"}`)
+	result, out, err := computerActionObservation(raw, "click")
+	metadata, ok := out.(map[string]any)
+	if err != nil || result != nil || !ok || metadata["completed"] != true || metadata["action"] != "click" || metadata["screenshot_error"] == nil {
+		t.Fatalf("expected a confirmed click with an observation error, got result=%+v metadata=%v err=%v", result, out, err)
+	}
+}
+
+func TestComputerImageMatchesRequestedRegion(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 3))); err != nil {
+		t.Fatal(err)
+	}
+	shot := protocol.ComputerScreenshot{Data: buf.Bytes(), MIMEType: "image/png", Width: 2, Height: 3, OriginY: 8, CoordinateSpace: "primary_display_pixels"}
+	want := protocol.ComputerRegion{X: 0, Y: 8, Width: 2, Height: 3}
+	_, structured, err := computerImageResult(shot, &want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata["origin_x"] != float64(0) || metadata["origin_y"] != float64(8) {
+		t.Fatalf("region origin lost: %s", raw)
+	}
+	for _, other := range []protocol.ComputerRegion{
+		{X: 1, Y: 8, Width: 2, Height: 3},
+		{X: 0, Y: 9, Width: 2, Height: 3},
+		{X: 0, Y: 8, Width: 1, Height: 3},
+		{X: 0, Y: 8, Width: 2, Height: 1},
+	} {
+		if result, _, err := computerImageResult(shot, &other); result != nil || err == nil || !strings.Contains(err.Error(), "INVALID_RESPONSE") {
+			t.Errorf("accepted a different region: requested %+v", other)
+		}
+	}
+}
+
+func TestComputerActionReportsCompletedWhenObservationFails(t *testing.T) {
+	s, project, mount, publicURL, private := newComputerTestServer(t)
+	conn := connectTestAgentWithHello(t, s, publicURL, mount.LunaID, private, protocol.Hello{
+		Capabilities: []string{"computer_use", protocol.ComputerActionObserve},
+	})
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+	client := computerTestClient(t, s, project.ID, &auth.Claims{Scopes: map[string]bool{"computer.use": true}})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	type reply struct {
+		result *mcp.CallToolResult
+		err    error
+	}
+	done := make(chan reply, 1)
+	go func() {
+		result, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "computer_action", Arguments: map[string]any{
+			"mount_id": mount.ID, "action": "type", "text": "once", "return_screenshot": true,
+		}})
+		done <- reply{result, err}
+	}()
+	envelope, err := readTestEnvelope(conn, time.Second)
+	if err != nil || envelope.Type != protocol.TypeRequest || envelope.Operation != protocol.ComputerActionObserve {
+		t.Fatalf("expected one action with observation: %v (%v)", envelope, err)
+	}
+	raw := json.RawMessage(`{"ok":true,"payload":{"action":"type","completed":true,"screenshot_error":"capture unavailable"}}`)
+	message, err := json.Marshal(protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: envelope.RequestID, Operation: envelope.Operation, Payload: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Write(ctx, websocket.MessageText, message); err != nil {
+		t.Fatal(err)
+	}
+	out := <-done
+	if out.err != nil || out.result.IsError {
+		t.Fatalf("capture failure must preserve the completed action: %v (%v)", out.result, out.err)
+	}
+	metadata, err := json.Marshal(out.result.StructuredContent)
+	if err != nil || !bytes.Contains(metadata, []byte(`"completed":true`)) || !bytes.Contains(metadata, []byte(`"screenshot_error":"capture unavailable"`)) {
+		t.Fatalf("missing partial success: %s (%v)", metadata, err)
+	}
+	for _, content := range out.result.Content {
+		if _, ok := content.(*mcp.ImageContent); ok {
+			t.Fatal("missing observation returned an image")
+		}
 	}
 }

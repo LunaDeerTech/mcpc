@@ -66,6 +66,7 @@ type Client struct {
 	Config           Config
 	Version          string
 	acquireKeepAwake func(keepawake.Mode) (io.Closer, error)
+	update           updateControl
 }
 
 type enrollmentResponse struct {
@@ -84,6 +85,18 @@ var terraHTTPClient = &http.Client{CheckRedirect: func(_ *http.Request, _ []*htt
 }}
 
 func DefaultConfigPath() string {
+	if runtime.GOOS == "darwin" {
+		// Terra's installers use the XDG location on macOS too. Retain
+		// Application Support for standalone installations and new enrollments.
+		installedDir := os.Getenv("XDG_CONFIG_HOME")
+		if installedDir == "" {
+			installedDir = filepath.Join(os.Getenv("HOME"), ".config")
+		}
+		installed := filepath.Join(installedDir, "mcpc-luna", "config.json")
+		if info, err := os.Stat(installed); err == nil && info.Mode().IsRegular() {
+			return installed
+		}
+	}
 	base, err := os.UserConfigDir()
 	if err != nil || base == "" {
 		base = filepath.Join(os.Getenv("HOME"), ".config")
@@ -322,6 +335,9 @@ func jitter(base time.Duration) time.Duration {
 
 func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt *Runtime, power *keepAwakeManager) (time.Duration, error) {
 	log.Printf("mcpc-luna: connecting to Terra %s", c.Config.TerraURL)
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 2*time.Second)
+	eligibilityErr := lunaUpdateEligibility(probeCtx, c.ConfigPath, c.Config.TerraURL)
+	cancelProbe()
 	attemptCtx, attemptCancel := context.WithTimeout(ctx, connectionAttemptLimit)
 	challenge, err := c.challenge(attemptCtx)
 	attemptCancel()
@@ -335,7 +351,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		return 0, err
 	}
 	dialCtx, dialCancel := context.WithTimeout(ctx, connectionAttemptLimit)
-	conn, resp, err := websocket.Dial(dialCtx, wsURL, nil)
+	conn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPClient: terraHTTPClient})
 	dialCancel()
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
@@ -350,7 +366,17 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 	conn.SetReadLimit(8 << 20)
 	writer := &wsWriter{conn: conn}
 	powerStatus := power.Snapshot()
-	helloPayload, _ := json.Marshal(protocol.Hello{LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Capabilities: []string{"files", "processes", "http_fetch", "tunnel_proxy", "computer_use", "keep_awake"}, Processes: rt.Snapshot("", ""), KeepAwake: &powerStatus})
+	lastFailure := readLunaUpdateFailure(c.ConfigPath)
+	hello := protocol.Hello{
+		Shell:  filepath.Base(commandShell()),
+		LunaID: c.Config.LunaID, Name: c.Config.Name, Version: c.Version, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		Capabilities:  []string{"files", protocol.FileNavigationCapability, "processes", "http_fetch", protocol.HTTPFetchMaxBytesCapability, "tunnel_proxy", "computer_use", protocol.ComputerScreenshotRegion, protocol.ComputerActionObserve, "keep_awake", protocol.LunaUpdateCapability},
+		UpdateFailure: lastFailure, Processes: rt.Snapshot("", ""), KeepAwake: &powerStatus,
+	}
+	if eligibilityErr != nil {
+		hello.UpdateUnavailableReason = eligibilityErr.Error()
+	}
+	helloPayload, _ := json.Marshal(hello)
 	helloCtx, helloCancel := context.WithTimeout(ctx, connectionAttemptLimit)
 	if err := writer.send(helloCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHello, Payload: helloPayload}); err != nil {
 		helloCancel()
@@ -387,14 +413,32 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		defer sessionWorkers.Done()
 		for {
 			select {
+			case <-rt.processChanged:
+				writeCtx, writeCancel := context.WithTimeout(sessionCtx, writeTimeout)
+				err := writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeProcessSnapshot, Payload: mustJSON(rt.Snapshot("", ""))})
+				writeCancel()
+				if err != nil {
+					writeErr <- err
+					return
+				}
 			case <-heartbeat.C:
 				writeCtx, writeCancel := context.WithTimeout(sessionCtx, writeTimeout)
-				err := writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeat, Payload: mustJSON(rt.Snapshot("", ""))})
+				err := writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeat})
 				if err == nil {
 					err = writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeProcessSnapshot, Payload: mustJSON(rt.Snapshot("", ""))})
 				}
 				if err == nil {
 					err = power.sendStatus(writeCtx, writer)
+				}
+				if err == nil {
+					// A failed installer can leave the original Luna online, without
+					// a reconnect. Forward the private receipt on its next heartbeat.
+					if report := readLunaUpdateFailure(c.ConfigPath); report.Valid() && (lastFailure == nil || *lastFailure != *report) {
+						err = writer.send(writeCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeLunaUpdateFailure, Payload: mustJSON(report)})
+						if err == nil {
+							lastFailure = report
+						}
+					}
 				}
 				writeCancel()
 				if err != nil {
@@ -484,6 +528,31 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 			if err != nil {
 				return time.Since(connectedAt), err
 			}
+		case protocol.TypeLunaUpdate:
+			if envelope.RequestID == "" {
+				continue
+			}
+			// Preparation downloads a binary, so it must not block heartbeats or
+			// other requests. A started installer owns its own lifetime.
+			sessionWorkers.Add(1)
+			go func(env protocol.Envelope) {
+				defer sessionWorkers.Done()
+				deadline := time.Now().Add(3 * time.Minute)
+				if !env.Deadline.IsZero() && env.Deadline.Before(deadline) {
+					deadline = env.Deadline
+				}
+				updateCtx, stop := context.WithDeadline(sessionCtx, deadline)
+				defer stop()
+				var result protocol.Response
+				if updateCtx.Err() != nil {
+					result = failure("TIMEOUT", "update request expired")
+				} else {
+					result = c.handleLunaUpdate(updateCtx, env.Payload)
+				}
+				replyCtx, done := context.WithTimeout(sessionCtx, writeTimeout)
+				defer done()
+				_ = writer.send(replyCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: env.RequestID, Payload: mustJSON(result)})
+			}(envelope)
 		case protocol.TypeRequest:
 			var request protocol.Request
 			if err := json.Unmarshal(envelope.Payload, &request); err != nil {
@@ -513,7 +582,7 @@ func (c *Client) connectOnce(ctx context.Context, private ed25519.PrivateKey, rt
 		case protocol.TypeTunnelOpen:
 			var open protocol.TunnelOpen
 			if json.Unmarshal(envelope.Payload, &open) == nil {
-				go c.openTunnelStream(sessionCtx, rt, open)
+				go c.openTunnelStream(sessionCtx, ctx, rt, writer, open)
 			}
 		case protocol.TypeCancel:
 			pendingMu.Lock()
@@ -609,39 +678,66 @@ func (w *wsWriter) send(ctx context.Context, envelope protocol.Envelope) error {
 	return w.conn.Write(ctx, websocket.MessageText, data)
 }
 
-func (c *Client) openTunnelStream(ctx context.Context, rt *Runtime, open protocol.TunnelOpen) {
-	port, err := rt.TunnelTarget(open.ProjectID, open.MountID, open.ProcessID)
-	if err != nil || open.Token == "" {
+func (c *Client) openTunnelStream(ctx, lifetime context.Context, rt *Runtime, writer *wsWriter, open protocol.TunnelOpen) {
+	if open.Token == "" {
 		return
 	}
-	local, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second)
+	fail := func(reason string) {
+		replyCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+		defer cancel()
+		_ = writer.send(replyCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeTunnelOpenFailed,
+			Payload: mustJSON(protocol.TunnelOpenFailure{Token: open.Token, Reason: reason})})
+	}
+	port, err := rt.TunnelTarget(open.ProjectID, open.MountID, open.ProcessID)
 	if err != nil {
+		fail(protocol.TunnelTargetGone)
+		return
+	}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	local, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		fail(protocol.TunnelUnavailable)
 		return
 	}
 	defer local.Close()
 	endpoint, err := tunnelStreamURL(c.Config.TerraURL)
 	if err != nil {
+		fail(protocol.TunnelUnavailable)
 		return
 	}
 	header := http.Header{}
 	header.Set("X-MCPC-Tunnel-Token", open.Token)
-	ws, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: header})
+	dialCtx, cancel := context.WithTimeout(ctx, connectionAttemptLimit)
+	ws, _, err := websocket.Dial(dialCtx, endpoint, &websocket.DialOptions{HTTPHeader: header})
+	cancel()
 	if err != nil {
+		fail(protocol.TunnelUnavailable)
 		return
 	}
 	ws.SetReadLimit(-1)
 	remote := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
 	defer remote.Close()
-	done := make(chan struct{}, 2)
+	done := make(chan error, 2)
 	go func() {
-		_, _ = io.Copy(local, remote)
-		if tcp, ok := local.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
-		}
-		done <- struct{}{}
+		_, err := io.Copy(local, remote)
+		done <- err
 	}()
-	go func() { _, _ = io.Copy(remote, local); done <- struct{}{} }()
-	<-done
+	go func() {
+		_, err := io.Copy(remote, local)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		// Send a real close frame before NetConn.Close cancels its readers.
+		// Transport errors must not look like a clean end of the HTTP body.
+		if err == nil {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		} else {
+			_ = ws.Close(websocket.StatusCode(1011), "tunnel stream interrupted")
+		}
+	case <-lifetime.Done():
+		_ = ws.CloseNow()
+	}
 }
 
 func tunnelStreamURL(base string) (string, error) {

@@ -50,15 +50,37 @@ jobs:
       - name: Compile embedded macOS helper
         if: runner.os == 'macOS'
         run: sh scripts/build-computer-helper.sh
-      - name: Install Xvfb for desktop integration tests
+      - name: Install Linux desktop test dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth sway grim wtype wlrctl wayland-utils dbus-daemon python3-gi gir1.2-gtk-3.0
       - name: Test Luna, computer and keep-awake backends
         run: go test ./internal/luna ./internal/computer ./internal/keepawake ./cmd/mcpc-luna
+      - name: Exercise the native background agent and all project tools
+        if: runner.os != 'Linux'
+        env:
+          MCPC_TEST_NATIVE_TOOLS: "1"
+        run: go test ./internal/terra -run '^TestNativeLunaTools$' -count=1 -timeout 5m -v
+      - name: Exercise the native background agent and all project tools on X11
+        if: runner.os == 'Linux'
+        env:
+          MCPC_TEST_NATIVE_TOOLS: "1"
+          MCPC_TEST_REQUIRE_DESKTOP: "1"
+          XDG_SESSION_TYPE: x11
+        run: xvfb-run -a go test ./internal/terra -run '^TestNativeLunaTools$' -count=1 -timeout 5m -v
+      - name: Exercise native macOS login and headless services
+        if: runner.os == 'macOS'
+        env:
+          MCPC_TEST_MACOS_LAUNCHD: "1"
+          MCPC_TEST_MACOS_BOOT: "1"
+        run: go test ./internal/terra -run '^TestMacOSInstallerLaunchAgent$' -count=1 -timeout 4m -v
       - name: Backend regression and MCP desktop integration
         if: runner.os == 'Linux'
         run: |
           go test -race ./...
+          MCPC_TEST_LUNA_UPDATE=1 go test ./internal/terra -run '^TestLunaPanelUpdateEndToEnd$' -count=1
+          sh scripts/test-sway.sh
           go vet ./...
       - name: Build Luna
         if: runner.os != 'macOS'
@@ -70,4 +92,6 @@ jobs:
           MCPC_LUNA_TARGETS="darwin-amd64 darwin-arm64" sh scripts/build-luna.sh
       - name: Windows installer integration
         if: runner.os == 'Windows'
-        run: go test ./internal/terra -run TestWindowsInstaller -timeout 3m
+        env:
+          MCPC_TEST_WINDOWS_BOOT: "1"
+        run: go test ./internal/terra -run TestWindowsInstaller -count=1 -timeout 6m -v

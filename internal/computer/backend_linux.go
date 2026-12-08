@@ -22,7 +22,12 @@ import (
 
 type x11Backend struct{ actions chan struct{} }
 
-func newBackend() Backend { return &x11Backend{actions: make(chan struct{}, 1)} }
+func newBackend() Backend {
+	if strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland") || os.Getenv("WAYLAND_DISPLAY") != "" {
+		return swayBackend{}
+	}
+	return &x11Backend{actions: make(chan struct{}, 1)}
+}
 
 type x11Desktop struct {
 	conn   *xgb.Conn
@@ -37,7 +42,7 @@ func openX11(ctx context.Context) (*x11Desktop, error) {
 		return nil, err
 	}
 	if strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland") || os.Getenv("WAYLAND_DISPLAY") != "" {
-		return nil, errors.New("Wayland desktop control is unsupported; sign in to an X11 session and start Luna there")
+		return nil, errors.New("Wayland is a separate desktop; restart Luna in the intended graphical session")
 	}
 	if os.Getenv("DISPLAY") == "" {
 		return nil, errors.New("no X11 desktop session: start Luna as the logged-in desktop user with DISPLAY and XAUTHORITY available")
@@ -122,8 +127,8 @@ func (b *x11Backend) Screenshot(ctx context.Context) (image.Image, error) {
 	}
 	defer d.close()
 	w, h := d.rect.Dx(), d.rect.Dy()
-	if w <= 0 || h <= 0 || w*h > 64*1024*1024 {
-		return nil, errors.New("X11 display dimensions are unsupported (maximum 64 megapixels)")
+	if err := validDimensions(w, h); err != nil {
+		return nil, err
 	}
 	reply, err := xproto.GetImage(d.conn, xproto.ImageFormatZPixmap, xproto.Drawable(d.screen.Root), int16(d.rect.Min.X), int16(d.rect.Min.Y), uint16(w), uint16(h), ^uint32(0)).Reply()
 	if err != nil {
@@ -177,6 +182,17 @@ func decodeX11Pixels(data []byte, width, height int, format xproto.Format, visua
 		return uint8(uint64((pixel&mask)>>shift) * 255 / uint64(mask>>shift))
 	}
 	out := image.NewRGBA(image.Rect(0, 0, width, height))
+	// The usual 24-bit TrueColor desktop is delivered as packed BGRX. Copy its
+	// channels directly instead of scaling three bit masks for every pixel.
+	if bpp == 32 && byteOrder == xproto.ImageOrderLSBFirst && visual.RedMask == 0xff0000 && visual.GreenMask == 0xff00 && visual.BlueMask == 0xff {
+		for y := range height {
+			src, dst := data[y*stride:y*stride+4*width], out.Pix[y*out.Stride:(y+1)*out.Stride]
+			for i := 0; i < len(src); i += 4 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = src[i+2], src[i+1], src[i], 255
+			}
+		}
+		return out, nil
+	}
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
 			i := y*stride + x*bpp/8

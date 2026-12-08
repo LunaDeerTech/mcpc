@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -21,10 +23,13 @@ import (
 )
 
 var (
-	ErrOffline      = errors.New("luna is offline")
-	ErrUnknown      = errors.New("request outcome is unknown")
-	ErrUnauthorized = errors.New("luna authentication failed")
-	ErrUnsupported  = errors.New("luna does not support keep-awake settings")
+	ErrOffline           = errors.New("luna is offline")
+	ErrUnknown           = errors.New("request outcome is unknown")
+	ErrUnauthorized      = errors.New("luna authentication failed")
+	ErrUnsupported       = errors.New("luna does not support keep-awake settings")
+	ErrTunnelTargetGone  = errors.New("tunnel target process has exited")
+	ErrTunnelUnavailable = errors.New("tunnel target unavailable")
+	ErrUpdateUnsupported = errors.New("connected Luna does not support remote updates")
 )
 
 type Broker struct {
@@ -40,6 +45,9 @@ type tunnelStreamWait struct {
 	LunaID    string
 	ExpiresAt time.Time
 	Ready     chan net.Conn
+	Failed    chan error
+	Done      chan struct{}
+	Owner     *Connection
 }
 
 type challenge struct {
@@ -56,6 +64,7 @@ type Connection struct {
 	done            chan struct{}
 	closeOnce       sync.Once
 	lastHeartbeat   time.Time
+	lastSnapshot    time.Time
 	keepAwakeSend   chan struct{}
 	keepAwakePolicy *protocol.KeepAwakeSettings
 }
@@ -234,19 +243,28 @@ func (b *Broker) updateKeepAwakeStatus(c *Connection, status protocol.KeepAwakeS
 }
 
 func (b *Broker) updateProcesses(c *Connection, processes []protocol.ProcessInfo) {
-	// Keep both hello copies consistent under the same locks, and ignore
-	// buffered snapshots from a connection that has since been replaced.
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.conns[c.lunaID] != c {
+		b.mu.Unlock()
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.hello.Processes = processes
+	cutoff := c.lastSnapshot
+	c.lastSnapshot = time.Now()
+	c.mu.Unlock()
 	hello := b.status[c.lunaID]
 	hello.Processes = processes
 	b.status[c.lunaID] = hello
+	b.mu.Unlock()
+
+	// Only a tunnel older than the preceding snapshot can be considered
+	// missing. A process started since then can still be reporting its state.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.store.ReconcileLunaTunnels(ctx, c.lunaID, cutoff, processes); err != nil {
+		log.Printf("mcpc: reconcile Luna tunnel targets: %v", err)
+	}
 }
 
 func (b *Broker) OpenTunnelStream(ctx context.Context, lunaID string, req protocol.TunnelOpen) (net.Conn, error) {
@@ -257,41 +275,43 @@ func (b *Broker) OpenTunnelStream(ctx context.Context, lunaID string, req protoc
 	if err != nil {
 		return nil, err
 	}
-	wait := &tunnelStreamWait{LunaID: lunaID, ExpiresAt: time.Now().UTC().Add(10 * time.Second), Ready: make(chan net.Conn, 1)}
+	wait := &tunnelStreamWait{LunaID: lunaID, ExpiresAt: time.Now().Add(10 * time.Second),
+		Ready: make(chan net.Conn), Failed: make(chan error, 1), Done: make(chan struct{})}
 	b.mu.Lock()
-	b.streams[token] = wait
 	c := b.conns[lunaID]
-	b.mu.Unlock()
 	if c == nil {
-		b.mu.Lock()
-		delete(b.streams, token)
 		b.mu.Unlock()
 		return nil, ErrOffline
 	}
-	req.Token = token
-	payload, _ := json.Marshal(req)
-	if err := c.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeTunnelOpen, Payload: payload}); err != nil {
+	wait.Owner = c
+	b.streams[token] = wait
+	b.mu.Unlock()
+	defer func() {
 		b.mu.Lock()
 		delete(b.streams, token)
 		b.mu.Unlock()
+		close(wait.Done)
+	}()
+	req.Token = token
+	payload, _ := json.Marshal(req)
+	if err := c.send(ctx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeTunnelOpen, Payload: payload}); err != nil {
 		return nil, ErrUnknown
 	}
-	timer := time.NewTimer(10 * time.Second)
+	timer := time.NewTimer(time.Until(wait.ExpiresAt))
 	defer timer.Stop()
 	select {
 	case conn := <-wait.Ready:
 		return conn, nil
+	case err := <-wait.Failed:
+		return nil, err
+	case <-c.done:
+		return nil, ErrOffline
 	case <-ctx.Done():
-		b.mu.Lock()
-		delete(b.streams, token)
-		b.mu.Unlock()
 		return nil, ctx.Err()
 	case <-timer.C:
-		b.mu.Lock()
-		delete(b.streams, token)
-		b.mu.Unlock()
 		return nil, context.DeadlineExceeded
 	}
+
 }
 
 func (b *Broker) ServeTunnelStream(w http.ResponseWriter, r *http.Request) error {
@@ -300,6 +320,9 @@ func (b *Broker) ServeTunnelStream(w http.ResponseWriter, r *http.Request) error
 	wait := b.streams[token]
 	if wait != nil {
 		delete(b.streams, token)
+		if b.conns[wait.LunaID] != wait.Owner {
+			wait = nil
+		}
 	}
 	b.mu.Unlock()
 	if wait == nil || !wait.ExpiresAt.After(time.Now().UTC()) {
@@ -317,7 +340,7 @@ func (b *Broker) ServeTunnelStream(w http.ResponseWriter, r *http.Request) error
 	select {
 	case wait.Ready <- nc:
 		return nil
-	default:
+	case <-wait.Done:
 		_ = nc.Close()
 		return ErrUnknown
 	}
@@ -403,6 +426,7 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 	}
 	c.SetReadLimit(8 << 20)
 	conn := &Connection{lunaID: lunaID, conn: c, pending: make(map[string]chan protocol.Envelope), done: make(chan struct{}), lastHeartbeat: time.Now().UTC()}
+	conn.lastSnapshot = time.Now()
 	if err := conn.expectHello(r.Context(), lunaID); err != nil {
 		_ = c.Close(websocket.StatusPolicyViolation, "hello required")
 		return err
@@ -419,10 +443,19 @@ func (b *Broker) ServeAgent(w http.ResponseWriter, r *http.Request, lunaID strin
 		_ = c.Close(websocket.StatusCode(1011), "failed to persist Luna runtime metadata")
 		return err
 	}
+	if err := b.store.ReconcileLunaTunnels(r.Context(), lunaID, conn.lastSnapshot, conn.hello.Processes); err != nil {
+		b.mu.Unlock()
+		_ = c.Close(websocket.StatusCode(1011), "failed to reconcile Luna tunnel targets")
+		return err
+	}
 	old := b.conns[lunaID]
 	b.conns[lunaID] = conn
 	b.status[lunaID] = conn.hello
+	initialFailure := conn.hello.UpdateFailure
 	b.mu.Unlock()
+	if initialFailure != nil {
+		b.noteUpdateFailure(conn, *initialFailure)
+	}
 	go b.readLoop(conn)
 	go b.heartbeatMonitor(conn)
 	b.syncKeepAwakeAsync(conn, false)
@@ -472,6 +505,12 @@ func (c *Connection) expectHello(ctx context.Context, lunaID string) error {
 	if !supportsKeepAwake(hello) || !validKeepAwakeStatus(hello.KeepAwake) {
 		hello.KeepAwake = nil
 	}
+	if !hello.UpdateFailure.Valid() || !slices.Contains(hello.Capabilities, protocol.LunaUpdateCapability) {
+		hello.UpdateFailure = nil
+	}
+	if len(hello.UpdateUnavailableReason) > 512 {
+		hello.UpdateUnavailableReason = "manual update required"
+	}
 	c.hello = hello
 	return nil
 }
@@ -505,6 +544,11 @@ func (b *Broker) readLoop(c *Connection) {
 			_ = c.send(ackCtx, protocol.Envelope{Version: protocol.Version, Type: protocol.TypeHeartbeatAck})
 			cancel()
 			b.syncKeepAwakeAsync(c, true)
+		case protocol.TypeLunaUpdateFailure:
+			var report protocol.LunaUpdateFailure
+			if json.Unmarshal(env.Payload, &report) == nil {
+				b.noteUpdateFailure(c, report)
+			}
 		case protocol.TypeKeepAwakeStatus:
 			var status protocol.KeepAwakeStatus
 			if json.Unmarshal(env.Payload, &status) == nil {
@@ -521,6 +565,22 @@ func (b *Broker) readLoop(c *Connection) {
 				ch <- env
 				close(ch)
 			}
+		case protocol.TypeTunnelOpenFailed:
+			var failure protocol.TunnelOpenFailure
+			if json.Unmarshal(env.Payload, &failure) != nil {
+				continue
+			}
+			b.mu.Lock()
+			wait := b.streams[failure.Token]
+			if wait != nil && wait.Owner == c && b.conns[c.lunaID] == c {
+				delete(b.streams, failure.Token)
+				reason := ErrTunnelUnavailable
+				if failure.Reason == protocol.TunnelTargetGone {
+					reason = ErrTunnelTargetGone
+				}
+				wait.Failed <- reason
+			}
+			b.mu.Unlock()
 		case protocol.TypeProcessSnapshot:
 			var processes []protocol.ProcessInfo
 			if json.Unmarshal(env.Payload, &processes) == nil {
@@ -554,14 +614,32 @@ func (c *Connection) close(status websocket.StatusCode, reason string) {
 }
 
 func (b *Broker) Dispatch(ctx context.Context, lunaID, operation string, request protocol.Request) (protocol.Response, error) {
+	return b.dispatch(ctx, lunaID, protocol.TypeRequest, operation, request)
+}
+
+// RequestLunaUpdate sends a device control message. Project operations always
+// use TypeRequest and cannot be interpreted as a software update.
+func (b *Broker) RequestLunaUpdate(ctx context.Context, lunaID string, request protocol.LunaUpdateRequest) (protocol.Response, error) {
+	if err := request.Validate(); err != nil {
+		return protocol.Response{}, err
+	}
+	return b.dispatch(ctx, lunaID, protocol.TypeLunaUpdate, "", request)
+}
+
+func (b *Broker) dispatch(ctx context.Context, lunaID, kind, operation string, request any) (protocol.Response, error) {
 	if luna, err := b.store.GetLunaContext(ctx, lunaID); err != nil || luna.Revoked || luna.PublicKey == "" {
 		return protocol.Response{}, ErrOffline
 	}
 	b.mu.RLock()
 	c := b.conns[lunaID]
+	hello := b.status[lunaID]
+	capable := kind != protocol.TypeLunaUpdate || (hello.UpdateUnavailableReason == "" && slices.Contains(hello.Capabilities, protocol.LunaUpdateCapability))
 	b.mu.RUnlock()
 	if c == nil {
 		return protocol.Response{}, ErrOffline
+	}
+	if !capable {
+		return protocol.Response{}, ErrUpdateUnsupported
 	}
 	id := uuid.NewString()
 	payload, err := json.Marshal(request)
@@ -572,7 +650,7 @@ func (b *Broker) Dispatch(ctx context.Context, lunaID, operation string, request
 	c.mu.Lock()
 	c.pending[id] = ch
 	c.mu.Unlock()
-	env := protocol.Envelope{Version: protocol.Version, Type: protocol.TypeRequest, RequestID: id, Operation: operation, Deadline: deadlineFromContext(ctx), Payload: payload}
+	env := protocol.Envelope{Version: protocol.Version, Type: kind, RequestID: id, Operation: operation, Deadline: deadlineFromContext(ctx), Payload: payload}
 	if err := c.send(ctx, env); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
@@ -626,6 +704,10 @@ func (b *Broker) Status(lunaID string) (protocol.Hello, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	h, ok := b.status[lunaID]
+	if h.UpdateFailure != nil {
+		report := *h.UpdateFailure
+		h.UpdateFailure = &report
+	}
 	if h.KeepAwake != nil {
 		status := *h.KeepAwake
 		h.KeepAwake = &status

@@ -35,11 +35,13 @@ scope is advertised in the normal OAuth discovery endpoints.
 | macOS 12.3+ | Signed-in, unlocked console session; Screen Recording for capture and Accessibility for input. |
 | Windows 10 1607+ / Server 2016+ | Signed-in, unlocked interactive user session. Services in session 0 and secure desktops are unavailable. |
 | Linux X11 | An accessible `DISPLAY`, the user's Xauthority credentials, TrueColor display, and XTEST extension for input. |
+| Linux Wayland (Sway) | Select one active output with `MCPC_SWAY_OUTPUT`. Install `swaymsg`, `wayland-info`, `grim` for capture, `wlrctl` for pointer input, and `wtype` for keyboard input. |
 
-Only the primary display is supported. Wayland sessions are rejected explicitly,
-including sessions where an XWayland display is available. Select an X11 session
-at login to use the Linux backend. Linux's X11 API does not provide a portable
-lock-screen detector; use Luna in an unlocked desktop session.
+On X11, macOS and Windows, coordinates refer to the primary display. On Sway,
+they refer to the selected output; keyboard events go to the focused application
+in that seat. GNOME and KDE Wayland sessions can use an X11 login where available.
+Linux's X11 API does not provide a portable lock-screen detector; run Luna in
+an unlocked desktop session.
 
 On Windows and macOS, Luna keeps the system and display awake while running by
 default. This prevents idle sleep during remote work; it does not unlock a
@@ -74,18 +76,41 @@ desktop terminal. X11 Unicode typing temporarily borrows unused keycodes and
 restores their mappings on completion or cancellation; it does not use the
 clipboard. If no unused keycode exists, the tool reports that limitation.
 
+For Sway, run `swaymsg -t get_outputs` inside the intended desktop and choose
+its output name. For example, for a user service with output `eDP-1`:
+
+```sh
+export MCPC_SWAY_OUTPUT=eDP-1
+systemctl --user import-environment MCPC_SWAY_OUTPUT SWAYSOCK WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE
+if [ -n "${XDG_SESSION_ID:-}" ]; then
+    systemctl --user import-environment XDG_SESSION_ID
+fi
+systemctl --user restart mcpc-luna.service
+```
+
+For a foreground Luna, set `MCPC_SWAY_OUTPUT` in the terminal that launches
+it. Check `computer_status` after changing outputs or sessions. Capture uses
+the compositor's screencopy protocol. Input requires a single `seat0` with
+a pointer, Sway's seat cursor commands and the virtual pointer and
+keyboard protocols. Where `XDG_SESSION_ID` is set, Luna checks
+the session's active and lock state with `loginctl`. Lockers that do not
+publish their state to logind cannot be detected through this check.
+
 ## MCP tools and examples
 
 | Tool | Input | Result |
 | --- | --- | --- |
 | `list_computers` | `{}` | Authorized mount/device identities, online state and protocol support. |
 | `computer_status` | `mount_id` | Platform/backend, `capture_available`, `input_available`, primary pixel dimensions and optional `reason`. |
-| `computer_screenshot` | `mount_id` | MCP image content plus width, height, MIME type and coordinate space. |
-| `computer_action` | `mount_id`, `action`, action-specific fields | Action name and `completed: true` after successful input injection. |
+| `computer_screenshot` | `mount_id`, optional `region` | MCP image content plus width, height, MIME type and coordinate space. Cropped images also include their origin on the display. |
+| `computer_action` | `mount_id`, `action`, action-specific fields, optional `return_screenshot` | Action name and `completed: true` after input injection. With `return_screenshot: true`, the result also includes the next full-screen image. |
 
 `supported` in discovery means Luna understands the computer protocol; call
 `computer_status` to find out whether its current desktop and permissions are
-ready. Older Luna versions report `COMPUTER_UNSUPPORTED` and must be upgraded.
+ready. On an online device, `supports_screenshot_region` and
+`supports_action_screenshot` indicate whether it can crop on the device or
+return an image with an action. For an older device, use full screenshots and
+separate action and screenshot calls if it advertises basic computer support.
 
 The following are the `arguments` objects for successive MCP tool calls:
 
@@ -94,13 +119,44 @@ The following are the `arguments` objects for successive MCP tool calls:
 ```
 
 Use this for `computer_status`, then `computer_screenshot`. Inspect the returned
-image before sending input. Screenshot pixels map directly to action coordinates
-with the primary display's top-left corner at `(0, 0)`; screenshots are never
-resized. Platform backends handle Retina and Windows DPI conversion.
+image before sending input. Full-screen pixels map directly to action coordinates
+with the primary display's top-left corner at `(0, 0)`. Platform backends handle
+Retina and Windows DPI conversion.
+
+To read a small dialog at its original resolution, pass a rectangle in primary
+display pixels. Luna crops the image before encoding and sending it to Terra.
 
 ```json
-{"mount_id":"<id>","action":"click","x":420,"y":280}
+{"mount_id":"<id>","region":{"x":600,"y":250,"width":400,"height":200}}
 ```
+
+For this image, a button at local pixel `(20, 30)` can be clicked at
+`(620, 280)`. Use the returned `origin_x` and `origin_y` for this conversion.
+A region must fit entirely on the display. If Luna predates region support,
+Terra reports `COMPUTER_UNSUPPORTED` for that request. Full-screen calls still
+work with that version.
+
+### Model interaction loop
+
+1. Select a mount with `list_computers`, check `computer_status`, and inspect the image from `computer_screenshot`.
+2. Choose one action from the observed UI. Include `return_screenshot: true` to inspect the result in the same tool call.
+3. Read the returned MCP image before choosing the next action. If the application is still loading, take another screenshot.
+
+```json
+{"mount_id":"<id>","action":"click","x":620,"y":280,"return_screenshot":true}
+```
+
+Luna keeps the desktop operation serialized through the capture and gives the
+application a brief opportunity to repaint. The application may still update
+later. A completed action whose capture fails returns `completed: true` and
+`screenshot_error`. In that case request a screenshot separately. If an old
+Luna reports `COMPUTER_UNSUPPORTED` for this option, the action was not sent.
+
+This interaction follows the action-and-observation loop in Anthropic's
+computer-use demo and the display-coordinate handling in OpenAI's desktop
+sample. MCPC delivers each frame as native MCP image content, so an MCP client
+can use these tools without translating a vendor-specific tool protocol.
+[Anthropic computer-use tool](https://github.com/anthropics/anthropic-quickstarts/blob/4a4224bdf0e9cfb3332167b69c90457403813625/computer-use-demo/computer_use_demo/tools/computer.py#L267-L277) · [OpenAI desktop worker](https://github.com/openai/openai-cua-sample-app/blob/6dd34b40acc1d002696ccd41aaf0a1f2f2be290c/python-app/app/desktop/worker.py#L46-L61)
 
 ```json
 {"mount_id":"<id>","action":"type","text":"你好，Luna 🙂"}
@@ -110,10 +166,12 @@ resized. Platform backends handle Retina and Windows DPI conversion.
 {"mount_id":"<id>","action":"key","keys":["ctrl","a"]}
 ```
 
-On macOS use `meta` for Command shortcuts. Other named keys are `alt`, `shift`,
+For the platform modifier use `cmd` or `command` on macOS, `win` on Windows,
+or `super` on Linux. Each is an alias for `meta`. Other named keys are `alt`, `shift`,
 `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `left`, `right`, `up`,
 `down`, `home`, `end`, `pageup`, `pagedown`, and `f1`–`f12`. ASCII letters and
-digits are accepted; use `type` for text and other characters. Chords contain
+digits are accepted. Common spellings such as `Control`, `Option`, `Return`,
+`Esc`, `PgDn`, and `ArrowLeft` also work. Use `type` for text and other characters. Chords contain
 1–8 distinct keys, and modifier keys are pressed first and released last.
 
 ```json
@@ -131,8 +189,8 @@ absolute value of 100 on either axis. `type` accepts 1–16,384 UTF-8 bytes with
 NUL. Unknown actions, inappropriate fields, and out-of-bounds coordinates fail
 before input injection.
 
-Capture another screenshot after an action to verify what the application did.
-`completed` confirms input injection, not the application's interpretation of it.
+`completed` confirms that Luna delivered the input. Use the observed screen to
+verify what the application did.
 Do not automatically retry an input action after a timeout or disconnected
 channel: some input may already have been applied. Capture a fresh screenshot
 after resolution/display changes or reconnects before continuing.
@@ -210,6 +268,10 @@ starts its own display, never the user's desktop):
 ```sh
 go test ./internal/computer -run TestX11DesktopIntegration -v
 ```
+
+Run `sh scripts/test-sway.sh` to exercise a separate Sway desktop through
+the public MCP endpoint. The fixture verifies delivered input using a GTK
+window. The Linux CI job installs its desktop test dependencies.
 
 Platform CI compiles the macOS helpers, exercises the embedded status protocol,
 runs Windows native ABI/Unicode/cleanup tests, and runs Linux Xvfb tests. Before

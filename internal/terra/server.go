@@ -34,6 +34,7 @@ import (
 	"github.com/LunaDeerTech/mcpc/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -62,6 +63,7 @@ type Server struct {
 	mcp          *mcp.StreamableHTTPHandler
 	mcpSchemas   *mcp.SchemaCache
 	close        sync.Once
+	updates      *lunaUpdateRunner
 	agentRateMu  sync.Mutex
 	agentRate    map[string]agentRateEntry
 	auditQueue   chan auditEnvelope
@@ -115,6 +117,7 @@ func New(cfg Config) (*Server, error) {
 	// Share the SDK's concurrency-safe cache so schema reflection/resolution is
 	// done once per type rather than for every concurrent request.
 	t.mcpSchemas = mcp.NewSchemaCache()
+	t.updates = newLunaUpdateRunner()
 	t.startAuditWorkers()
 	t.mcp = mcp.NewStreamableHTTPHandler(t.newMCPServer, &mcp.StreamableHTTPOptions{
 		Stateless:    true,
@@ -127,6 +130,7 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) Close() error {
 	var err error
 	s.close.Do(func() {
+		s.updates.close()
 		s.broker.Close()
 		if s.auditQueue != nil {
 			s.auditMu.Lock()
@@ -381,6 +385,8 @@ func (s *Server) routes() http.Handler {
 		api.Post("/lunas/{luna_id}/rotate-token", s.rotateLunaToken)
 		api.Post("/lunas/{luna_id}/revoke", s.revokeLuna)
 		api.Patch("/lunas/{luna_id}/keep-awake", s.setLunaKeepAwake)
+		api.Get("/lunas/{luna_id}/update", s.handleLunaUpdate)
+		api.Post("/lunas/{luna_id}/update", s.handleLunaUpdate)
 		api.Get("/lunas/{luna_id}/browse", s.browseLuna)
 		api.Get("/projects", s.listProjects)
 		api.Post("/projects", s.createProject)
@@ -843,12 +849,14 @@ func (s *Server) newMCPServer(r *http.Request) *mcp.Server {
 	claims, _ := r.Context().Value(claimsContextKey{}).(*auth.Claims)
 	server := mcp.NewServer(&mcp.Implementation{Name: "mcpc-terra", Version: s.cfg.Version}, &mcp.ServerOptions{SchemaCache: s.mcpSchemas})
 	addProjectTools(s, server, projectID, claims)
-	server.AddResourceTemplate(&mcp.ResourceTemplate{
-		URITemplate: "mcpc://mount/{mount_id}/{relative_path}",
-		Name:        "mounted-file",
-		Title:       "Mounted file",
-		Description: "Read a file from an authorized MCPC mount.",
-	}, s.resourceReadHandler(projectID, claims))
+	if claims != nil && claims.Scopes["files.read"] {
+		server.AddResourceTemplate(&mcp.ResourceTemplate{
+			URITemplate: "mcpc://mount/{mount_id}/{+relative_path}",
+			Name:        "mounted-file",
+			Title:       "Mounted file",
+			Description: "Read a complete file (up to 1 MiB). Separate path segments with / and percent-encode their names (including ? and #). Use read_file with offset/limit for larger files.",
+		}, s.resourceReadHandler(projectID, claims))
+	}
 	server.AddReceivingMiddleware(mcpHTTPRequestContext(r.Context()), s.auditMCPMiddleware(projectID))
 	return server
 }
@@ -1029,6 +1037,17 @@ func (s *Server) callRaw(ctx context.Context, claims *auth.Claims, projectID, mo
 	if !s.mountAllows(mount, scope) {
 		return nil, codedError{"PERMISSION_DENIED", "mount permission is disabled"}
 	}
+	if fetch, ok := payload.(protocol.HTTPFetchRequest); ok && fetch.MaxBytes != nil {
+		if *fetch.MaxBytes < 1 || *fetch.MaxBytes > protocol.MaxHTTPFetchBytes {
+			return nil, codedError{"INVALID_ARGUMENT", "max_bytes must be between 1 and 2097152"}
+		}
+		if !s.broker.Online(mount.LunaID) {
+			return nil, codedError{"LUNA_OFFLINE", "Luna is unavailable"}
+		}
+		if !s.broker.HasCapability(mount.LunaID, protocol.HTTPFetchMaxBytesCapability) {
+			return nil, codedError{"LUNA_UPGRADE_REQUIRED", "upgrade Luna to use max_bytes with http_fetch"}
+		}
+	}
 	if scope == "computer.use" {
 		if !s.broker.Online(mount.LunaID) {
 			return nil, codedError{"LUNA_OFFLINE", "Luna is unavailable"}
@@ -1036,9 +1055,25 @@ func (s *Server) callRaw(ctx context.Context, claims *auth.Claims, projectID, mo
 		if !s.broker.HasCapability(mount.LunaID, "computer_use") {
 			return nil, codedError{"COMPUTER_UNSUPPORTED", "upgrade and restart Luna to enable computer use"}
 		}
+		if operation == protocol.ComputerScreenshotRegion && !s.broker.HasCapability(mount.LunaID, protocol.ComputerScreenshotRegion) {
+			return nil, codedError{"COMPUTER_UNSUPPORTED", "upgrade and restart Luna to capture a screenshot region"}
+		}
+		if operation == protocol.ComputerActionObserve && !s.broker.HasCapability(mount.LunaID, protocol.ComputerActionObserve) {
+			return nil, codedError{"COMPUTER_UNSUPPORTED", "upgrade and restart Luna to return a screenshot with a desktop action"}
+		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
+	}
+	var needsPaging bool
+	switch p := payload.(type) {
+	case protocol.DirectoryRequest:
+		needsPaging = p.Cursor != "" || p.Limit != 0
+	case protocol.SearchRequest:
+		needsPaging = p.Cursor != ""
+	}
+	if needsPaging && s.broker.Online(mount.LunaID) && !s.broker.HasCapability(mount.LunaID, protocol.FileNavigationCapability) {
+		return nil, codedError{"UNSUPPORTED", "update Luna to enable file navigation pagination"}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1048,7 +1083,12 @@ func (s *Server) callRaw(ctx context.Context, claims *auth.Claims, projectID, mo
 	callCtx := ctx
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, 15*time.Minute)
+		dispatchBudget := 15 * time.Minute
+		if operation == "run_command" {
+			// Allow a maximum-duration command to send its timeout diagnostics.
+			dispatchBudget += 5 * time.Second
+		}
+		callCtx, cancel = context.WithTimeout(ctx, dispatchBudget)
 		defer cancel()
 	}
 	response, dispatchErr := s.broker.Dispatch(callCtx, mount.LunaID, operation, request)
@@ -1066,7 +1106,14 @@ func (s *Server) callRaw(ctx context.Context, claims *auth.Claims, projectID, mo
 		if code == "" {
 			code = "OPERATION_FAILED"
 		}
-		return nil, codedError{code, response.Message}
+		failure := codedError{code, response.Message}
+		if operation == "run_command" && code == "TIMEOUT" {
+			var result protocol.CommandResult
+			if json.Unmarshal(response.Payload, &result) == nil && result.TimedOut {
+				return nil, &commandTimeoutError{codedError: failure, result: result}
+			}
+		}
+		return nil, failure
 	}
 	return response.Payload, nil
 }
@@ -1099,6 +1146,11 @@ func (e codedError) Error() string {
 	return e.code + ": " + e.message
 }
 
+type commandTimeoutError struct {
+	codedError
+	result protocol.CommandResult
+}
+
 type mountArgs struct {
 	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
 }
@@ -1106,20 +1158,28 @@ type pathArgs struct {
 	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
 	Path    string `json:"path,omitempty" jsonschema:"path relative to the mount"`
 }
-type readArgs struct {
+type directoryArgs struct {
 	MountID string `json:"mount_id" jsonschema:"stable mount UUID"`
-	Path    string `json:"path" jsonschema:"path relative to the mount"`
-	Offset  int64  `json:"offset,omitempty" jsonschema:"byte offset"`
-	Limit   int64  `json:"limit,omitempty" jsonschema:"maximum 1 MiB per call"`
+	Path    string `json:"path,omitempty" jsonschema:"directory relative to the mount"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"1 to 500 entries per page (default 100)"`
+	Cursor  string `json:"cursor,omitempty" jsonschema:"next_cursor from the previous directory page"`
+}
+type readArgs struct {
+	MountID    string `json:"mount_id" jsonschema:"stable mount UUID"`
+	Path       string `json:"path" jsonschema:"path relative to the mount"`
+	Offset     int64  `json:"offset,omitempty" jsonschema:"byte offset"`
+	Limit      int64  `json:"limit,omitempty" jsonschema:"maximum 1 MiB per call"`
+	OmitSHA256 bool   `json:"omit_sha256,omitempty" jsonschema:"omit the full-file SHA-256 to avoid scanning the whole file on each page"`
 }
 type searchArgs struct {
 	MountID       string `json:"mount_id" jsonschema:"stable mount UUID"`
 	Path          string `json:"path,omitempty" jsonschema:"directory relative to the mount"`
 	Query         string `json:"query" jsonschema:"text or regular expression"`
-	Glob          string `json:"glob,omitempty" jsonschema:"optional path glob"`
+	Glob          string `json:"glob,omitempty" jsonschema:"basename glob at any depth or slash-separated path relative to the search root; ** spans folders"`
 	Regex         bool   `json:"regex,omitempty"`
 	CaseSensitive bool   `json:"case_sensitive,omitempty"`
-	MaxResults    int    `json:"max_results,omitempty"`
+	MaxResults    int    `json:"max_results,omitempty" jsonschema:"1 to 500 matches per page (default 100)"`
+	Cursor        string `json:"cursor,omitempty" jsonschema:"next_cursor from the same search"`
 }
 type writeArgs struct {
 	MountID        string `json:"mount_id" jsonschema:"stable mount UUID"`
@@ -1154,7 +1214,7 @@ type commandArgs struct {
 	Command string            `json:"command" jsonschema:"shell command; high risk"`
 	CWD     string            `json:"cwd,omitempty" jsonschema:"path relative to the selected mount; empty means the mount root"`
 	Env     map[string]string `json:"env,omitempty"`
-	Timeout int               `json:"timeout_seconds,omitempty"`
+	Timeout int               `json:"timeout_seconds,omitempty" jsonschema:"execution timeout in seconds; default 60, maximum 900"`
 }
 type startArgs struct {
 	MountID string            `json:"mount_id" jsonschema:"stable mount UUID"`
@@ -1165,15 +1225,31 @@ type startArgs struct {
 }
 type processArgs struct {
 	MountID   string `json:"mount_id" jsonschema:"stable mount UUID"`
-	ProcessID string `json:"process_id,omitempty"`
-	Stream    string `json:"stream,omitempty"`
-	Cursor    uint64 `json:"cursor,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
+	ProcessID string `json:"process_id" jsonschema:"ID returned by start_process"`
+	Stream    string `json:"stream,omitempty" jsonschema:"stdout (default) or stderr"`
+	Cursor    uint64 `json:"cursor,omitempty" jsonschema:"byte cursor returned by a previous read of this stream"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"maximum bytes to read; default 131072, maximum 4194304"`
 }
+
+var processOutputSchema = func() *jsonschema.Schema {
+	schema, err := jsonschema.For[processArgs](nil)
+	if err != nil {
+		panic(err)
+	}
+	schema.Properties["stream"].Enum = []any{"stdout", "stderr"}
+	return schema
+}()
+
+type stopArgs struct {
+	MountID   string `json:"mount_id" jsonschema:"stable mount UUID"`
+	ProcessID string `json:"process_id" jsonschema:"ID returned by start_process"`
+}
+
 type fetchArgs struct {
+	MaxBytes  *int              `json:"max_bytes,omitempty" jsonschema:"maximum response body bytes before encoding; 1–2097152, default 2097152"`
 	MountID   string            `json:"mount_id" jsonschema:"stable mount UUID"`
 	ProcessID string            `json:"process_id" jsonschema:"managed process UUID"`
-	Path      string            `json:"path" jsonschema:"relative URL path"`
+	Path      string            `json:"path" jsonschema:"local URL path beginning with / and optional query string"`
 	Headers   map[string]string `json:"headers,omitempty"`
 	Method    string            `json:"method,omitempty" jsonschema:"GET or HEAD"`
 }
@@ -1194,47 +1270,29 @@ func openWorldAnnotations() *mcp.ToolAnnotations {
 
 func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *auth.Claims) {
 	addComputerTools(s, server, projectID, claims)
-	// The SDK passes a derived context to handlers. Wrap the server's tool
-	// callbacks by putting the request identity into the context they receive.
-	// Stateless requests have one server, so a small context-aware dispatcher is
-	// sufficient and keeps project routing out of tool arguments.
-	_ = claims
-	addToolWithProject(server, projectID, claims, "list_mounts", "List authorized project mounts before selecting a mount_id. Never select by alias alone: compare display_name (the user-defined alias), description, luna_name, luna_id, and path to disambiguate mounts, then use the returned mount_id for every operation.", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, _ struct{}) (any, error) {
-		if c == nil || !c.Scopes["files.read"] {
-			return nil, codedError{"PERMISSION_DENIED", "OAuth token does not grant files.read"}
-		}
-		mounts, err := s.store.ListMountsContext(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]map[string]any, 0, len(mounts))
-		for _, m := range mounts {
-			out = append(out, map[string]any{"mount_id": m.ID, "display_name": m.Alias, "description": m.Description, "luna_id": m.LunaID, "luna_name": m.LunaName, "path": m.Path, "read": m.CanRead, "write": m.CanWrite, "execute": m.CanExec, "http_fetch": m.CanHTTP, "tunnel": m.CanTunnel, "computer_use": m.CanComputer, "online": s.broker.Online(m.LunaID)})
-		}
-		return map[string]any{"project_id": p, "mounts": out}, nil
-	})
-	addToolWithProject(server, projectID, claims, "list_directory", "List entries in a mounted directory", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
-		return s.call(ctx, c, p, in.MountID, "list_directory", "files.read", protocol.PathRequest{Path: in.Path})
+	addToolWithProject(server, projectID, claims, "list_mounts", "Discover authorized mounts. Compare display_name, description, luna_name and path before selecting a mount_id. Permission flags are effective for this token. Online devices may report their OS and shell.", "", readOnlyAnnotations(), s.listToolMounts)
+	addToolWithProject(server, projectID, claims, "list_directory", "List a mounted directory in stable name order; pass next_cursor to continue", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in directoryArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "list_directory", "files.read", protocol.DirectoryRequest{Path: in.Path, Limit: in.Limit, Cursor: in.Cursor})
 	})
 	addToolWithProject(server, projectID, claims, "stat_path", "Stat a mounted path", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "stat_path", "files.read", protocol.PathRequest{Path: in.Path})
 	})
 	addToolWithProject(server, projectID, claims, "read_file", "Read UTF-8 or base64 file content", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in readArgs) (any, error) {
-		return s.call(ctx, c, p, in.MountID, "read_file", "files.read", protocol.FileReadRequest{Path: in.Path, Offset: in.Offset, Limit: in.Limit})
+		return s.call(ctx, c, p, in.MountID, "read_file", "files.read", protocol.FileReadRequest{Path: in.Path, Offset: in.Offset, Limit: in.Limit, OmitSHA256: in.OmitSHA256})
 	})
-	addToolWithProject(server, projectID, claims, "search_files", "Search text files under a mount", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in searchArgs) (any, error) {
-		return s.call(ctx, c, p, in.MountID, "search_files", "files.read", protocol.SearchRequest{Path: in.Path, Query: in.Query, Glob: in.Glob, Regex: in.Regex, CaseSensitive: in.CaseSensitive, MaxResults: in.MaxResults})
+	addToolWithProject(server, projectID, claims, "search_files", "Search UTF-8 text up to 4 MiB per file; results include skip counts, bounded line snippets and next_cursor when more work remains", "files.read", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in searchArgs) (any, error) {
+		return s.call(ctx, c, p, in.MountID, "search_files", "files.read", protocol.SearchRequest{Path: in.Path, Query: in.Query, Glob: in.Glob, Regex: in.Regex, CaseSensitive: in.CaseSensitive, MaxResults: in.MaxResults, Cursor: in.Cursor})
 	})
-	addToolWithProject(server, projectID, claims, "write_file", "Atomically write a file with optional optimistic locking", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in writeArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "write_file", "Atomically write a file with optional optimistic locking", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in writeArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "write_file", "files.write", protocol.FileWriteRequest{Path: in.Path, Content: in.Content, Encoding: in.Encoding, ExpectedSHA256: in.ExpectedSHA256, CreateParents: in.CreateParents})
 	})
-	addToolWithProject(server, projectID, claims, "apply_patch", patchToolDescription, "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in patchArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "apply_patch", patchToolDescription, "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in patchArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "apply_patch", "files.write", protocol.PatchRequest{Patch: in.Patch, ExpectedSHA256: in.ExpectedSHA256})
 	})
 	addToolWithProject(server, projectID, claims, "create_directory", "Create a directory", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "create_directory", "files.write", protocol.PathRequest{Path: in.Path})
 	})
-	addToolWithProject(server, projectID, claims, "copy_path", "Copy a file or directory within a mount", "files.write", writeAnnotations(false), func(ctx context.Context, c *auth.Claims, p string, in moveArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "copy_path", "Copy a file or directory within a mount", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in moveArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "copy_path", "files.write", protocol.MoveCopyRequest{Source: in.Source, Target: in.Target})
 	})
 	addToolWithProject(server, projectID, claims, "move_path", "Move a path within a mount", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in moveArgs) (any, error) {
@@ -1243,19 +1301,19 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 	addToolWithProject(server, projectID, claims, "delete_path", "Delete a path from a mount; high risk", "files.write", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in pathArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "delete_path", "files.write", protocol.PathRequest{Path: in.Path})
 	})
-	addToolWithProject(server, projectID, claims, "run_command", "Run a non-interactive shell command in the selected mount; cwd is relative to that mount and empty means the mount root; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in commandArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "run_command", "Run a non-interactive shell command in the selected mount; cwd is relative to that mount and empty means the mount root; high risk", "commands.execute", tunnelAnnotations(false, true), func(ctx context.Context, c *auth.Claims, p string, in commandArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "run_command", "commands.execute", protocol.RunCommandRequest{Command: in.Command, CWD: in.CWD, Env: in.Env, Timeout: in.Timeout})
 	})
-	addToolWithProject(server, projectID, claims, "start_process", "Start a managed process in the selected mount and allocate a loopback PORT; cwd is relative to that mount and empty means the mount root; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in startArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "start_process", "Start a managed process in the selected mount and allocate a loopback PORT; cwd is relative to that mount and empty means the mount root; high risk", "commands.execute", tunnelAnnotations(false, true), func(ctx context.Context, c *auth.Claims, p string, in startArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "start_process", "commands.execute", protocol.StartProcessRequest{Command: in.Command, CWD: in.CWD, Env: in.Env, PortEnv: in.PortEnv})
 	})
-	addToolWithProject(server, projectID, claims, "list_processes", "List managed processes for a mount", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in mountArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "list_processes", "List running processes and recently completed processes with exit status. Completed records expire after 15 minutes or earlier when the history budget is full.", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in mountArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "list_processes", "commands.execute", protocol.ProcessOutputRequest{})
 	})
-	addToolWithProject(server, projectID, claims, "read_process_output", "Read managed process output using a cursor", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in processArgs) (any, error) {
+	addToolWithProject(server, projectID, claims, "read_process_output", "Read one stdout or stderr page. Pass next_cursor to continue; compare with first_available_cursor to detect overwritten logs. A finished process reports its exit code.", "commands.execute", readOnlyAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in processArgs) (any, error) {
 		return s.call(ctx, c, p, in.MountID, "read_process_output", "commands.execute", protocol.ProcessOutputRequest{ProcessID: in.ProcessID, Stream: in.Stream, Cursor: in.Cursor, Limit: in.Limit})
-	})
-	addToolWithProject(server, projectID, claims, "stop_process", "Stop a managed process group; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in processArgs) (any, error) {
+	}, processOutputSchema)
+	addToolWithProject(server, projectID, claims, "stop_process", "Stop a managed process group; high risk", "commands.execute", writeAnnotations(true), func(ctx context.Context, c *auth.Claims, p string, in stopArgs) (any, error) {
 		out, err := s.call(ctx, c, p, in.MountID, "stop_process", "commands.execute", protocol.StopProcessRequest{ProcessID: in.ProcessID})
 		if err == nil {
 			_ = s.store.CloseTunnelsForProcessContext(ctx, p, in.MountID, in.ProcessID)
@@ -1263,7 +1321,7 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 		return out, err
 	})
 	addToolWithProject(server, projectID, claims, "http_fetch", "GET or HEAD a path on a managed loopback process", "http.fetch", openWorldAnnotations(), func(ctx context.Context, c *auth.Claims, p string, in fetchArgs) (any, error) {
-		return s.call(ctx, c, p, in.MountID, "http_fetch", "http.fetch", protocol.HTTPFetchRequest{ProcessID: in.ProcessID, Path: in.Path, Headers: in.Headers, Method: in.Method})
+		return s.call(ctx, c, p, in.MountID, "http_fetch", "http.fetch", protocol.HTTPFetchRequest{ProcessID: in.ProcessID, Path: in.Path, Headers: in.Headers, Method: in.Method, MaxBytes: in.MaxBytes})
 	})
 	addToolWithProject(server, projectID, claims, "create_tunnel", "Expose a running MCPC managed process through a temporary public bearer URL for external testing. Only use when the user needs external access; keep the returned URL secret.", "tunnels.manage", tunnelAnnotations(false, false), func(ctx context.Context, c *auth.Claims, p string, in createTunnelArgs) (any, error) {
 		return s.createTunnel(ctx, c, p, in)
@@ -1276,12 +1334,35 @@ func addProjectTools(s *Server, server *mcp.Server, projectID string, claims *au
 	})
 }
 
-func addToolWithProject[In any](server *mcp.Server, projectID string, claims *auth.Claims, name, description, scope string, annotations *mcp.ToolAnnotations, fn toolFunc[In]) {
-	meta := mcp.Meta{"securitySchemes": []any{map[string]any{"type": "oauth2", "scopes": []string{scope}}}}
-	mcp.AddTool[In, any](server, &mcp.Tool{Name: name, Description: description, Annotations: annotations, Meta: meta}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+func addToolWithProject[In any](server *mcp.Server, projectID string, claims *auth.Claims, name, description, scope string, annotations *mcp.ToolAnnotations, fn toolFunc[In], inputSchema ...*jsonschema.Schema) {
+	if claims == nil || (scope != "" && !claims.Scopes[scope]) {
+		return
+	}
+	var schemes []any
+	for _, granted := range projectToolScopes {
+		if (scope == "" || granted == scope) && claims.Scopes[granted] {
+			schemes = append(schemes, map[string]any{"type": "oauth2", "scopes": []string{granted}})
+		}
+	}
+	if len(schemes) == 0 {
+		return
+	}
+	meta := mcp.Meta{"securitySchemes": schemes}
+	tool := &mcp.Tool{Name: name, Description: description, Annotations: annotations, Meta: meta}
+	if output := projectToolOutputs[name]; output != nil {
+		tool.OutputSchema = output
+	}
+	if len(inputSchema) > 0 {
+		tool.InputSchema = inputSchema[0]
+	}
+	mcp.AddTool[In, any](server, tool, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
 		ctx = context.WithValue(ctx, claimsContextKey{}, claims)
 		ctx = context.WithValue(ctx, projectContextKey{}, projectID)
 		out, err := fn(ctx, claims, projectID, input)
+		if failure, ok := err.(*commandTimeoutError); ok {
+			partial, _ := json.Marshal(failure.result)
+			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: failure.Error() + "\n" + string(partial)}}}, failure.result, nil
+		}
 		return nil, out, err
 	})
 }
@@ -1295,6 +1376,9 @@ func (s *Server) resourceReadHandler(projectID string, claims *auth.Claims) mcp.
 		if err != nil || u.Scheme != "mcpc" || u.Host != "mount" {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
+		if strings.ContainsAny(req.Params.URI, "?#") {
+			return nil, codedError{"INVALID_RESOURCE_URI", "resource is a file path; percent-encode ? and # in filenames"}
+		}
 		parts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 		if len(parts) < 2 || parts[0] == "" {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
@@ -1303,16 +1387,18 @@ func (s *Server) resourceReadHandler(projectID string, claims *auth.Claims) mcp.
 		if err != nil {
 			return nil, err
 		}
-		out, err := s.call(ctx, claims, projectID, parts[0], "read_file", "files.read", protocol.FileReadRequest{Path: relative, Limit: 1 << 20})
+		raw, err := s.callRaw(ctx, claims, projectID, parts[0], "read_file", "files.read", protocol.FileReadRequest{Path: relative, Limit: 1 << 20, OmitSHA256: true})
 		if err != nil {
 			return nil, err
 		}
-		file, ok := out.(map[string]any)
-		if !ok {
-			return nil, errors.New("invalid file result")
+		var file protocol.FileResult
+		if err := json.Unmarshal(raw, &file); err != nil {
+			return nil, err
 		}
-		content, _ := file["content"].(string)
-		encoding, _ := file["encoding"].(string)
+		if file.Truncated {
+			return nil, codedError{"RESOURCE_TOO_LARGE", "file exceeds the 1 MiB resource limit; use read_file with offset and limit"}
+		}
+		content, encoding := file.Content, file.Encoding
 		contents := &mcp.ResourceContents{URI: req.Params.URI, MIMEType: "text/plain"}
 		if encoding == "base64" {
 			contents.MIMEType = "application/octet-stream"
@@ -1396,14 +1482,13 @@ func (s *Server) installScript(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) downloadLuna(w http.ResponseWriter, r *http.Request) {
 	goos, arch := chi.URLParam(r, "os"), chi.URLParam(r, "arch")
-	if (goos != "darwin" && goos != "linux" && goos != "windows") || (arch != "amd64" && arch != "arm64") {
+	name, ok := lunaArtifactName(goos, arch)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	name := "mcpc-luna-" + goos + "-" + arch
 	downloadName := "mcpc-luna"
 	if goos == "windows" {
-		name += ".exe"
 		downloadName += ".exe"
 	}
 	path := filepath.Join(s.cfg.LunaArtifactsDir, name)
@@ -1608,7 +1693,12 @@ func (s *Server) browseLuna(w http.ResponseWriter, r *http.Request) {
 		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "path must be absolute"})
 		return
 	}
-	payload, _ := json.Marshal(protocol.PathRequest{Path: "."})
+	cursor := r.URL.Query().Get("cursor")
+	if cursor != "" && !s.broker.HasCapability(id, protocol.FileNavigationCapability) {
+		auth.JSON(w, http.StatusBadRequest, map[string]string{"error": "update Luna to enable directory pagination"})
+		return
+	}
+	payload, _ := json.Marshal(protocol.DirectoryRequest{Path: ".", Cursor: cursor})
 	request := protocol.Request{MountPath: protocol.CleanMountPath(path), Permissions: map[string]bool{"read": true}, Payload: payload}
 	response, err := s.broker.Dispatch(r.Context(), id, "list_directory", request)
 	if err != nil {
@@ -1967,7 +2057,8 @@ func (s *Server) addMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := protocol.CleanMountPath(req.Path)
-	payload, _ := json.Marshal(protocol.PathRequest{Path: "."})
+	// Older Lunas ignore validate_only and return their usual directory listing.
+	payload, _ := json.Marshal(protocol.DirectoryRequest{Path: ".", ValidateOnly: true})
 	response, err := s.broker.Dispatch(r.Context(), req.LunaID, "list_directory", protocol.Request{ProjectID: projectID, MountPath: path, Permissions: map[string]bool{"read": true}, Payload: payload})
 	if err != nil || !response.OK {
 		message := "unable to validate path"

@@ -5,10 +5,13 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
 )
 
 func (s *Store) migrateTunnelSecret() error {
@@ -215,6 +218,28 @@ func (s *Store) DeleteTunnel(id string) error {
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// ReconcileLunaTunnels closes tunnels for explicitly stopped processes or for
+// processes absent from a full snapshot. The cutoff protects tunnels created
+// while a snapshot was in flight. A transient disconnect alone changes nothing.
+func (s *Store) ReconcileLunaTunnels(ctx context.Context, lunaID string, before time.Time, processes []protocol.ProcessInfo) error {
+	running, stopped := []string{}, []string{}
+	for _, process := range processes {
+		if process.Running {
+			running = append(running, process.ID)
+		} else {
+			stopped = append(stopped, process.ID)
+		}
+	}
+	runningJSON, _ := json.Marshal(running)
+	stoppedJSON, _ := json.Marshal(stopped)
+	_, err := s.db.ExecContext(ctx, `UPDATE tunnels SET closed_at=?
+		WHERE luna_id=? AND closed_at='' AND julianday(expires_at) > julianday('now') AND (
+		  process_id IN (SELECT value FROM json_each(?)) OR
+		  (julianday(created_at) < julianday(?) AND process_id NOT IN (SELECT value FROM json_each(?)))
+		)`, time.Now().UTC().Format(time.RFC3339Nano), lunaID, string(stoppedJSON), before.UTC().Format(time.RFC3339Nano), string(runningJSON))
+	return err
 }
 
 func (s *Store) CloseTunnelsForProcess(projectID, mountID, processID string) error {

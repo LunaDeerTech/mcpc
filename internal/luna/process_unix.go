@@ -9,11 +9,16 @@ import (
 	"syscall"
 )
 
-func shellCommand(ctx context.Context, command string) *exec.Cmd {
+func commandShell() string {
 	shell := os.Getenv("SHELL")
 	if shell == "" {
 		shell = "/bin/sh"
 	}
+	return shell
+}
+
+func shellCommand(ctx context.Context, command string) *exec.Cmd {
+	shell := commandShell()
 	cmd := exec.CommandContext(ctx, shell, "-lc", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd

@@ -143,10 +143,10 @@ func winDesktopSize() (int, int, error) {
 	}
 	width, _, _ := winGetSystemMetrics.Call(0) // SM_CXSCREEN; per-monitor DPI aware.
 	height, _, _ := winGetSystemMetrics.Call(1)
-	// Bound allocations as well as the signed Win32 dimensions. These bounds
-	// permit large displays while refusing malformed/headless display metrics.
-	if width == 0 || height == 0 || width > 32768 || height > 32768 || width*height > 100_000_000 {
-		return 0, 0, errors.New("Windows primary display is unavailable or exceeds the supported 100 megapixel capture size")
+	// The display can change between Status and capture. Reapply the shared
+	// limit before allocating either the native bitmap or the Go pixel copy.
+	if err := validDimensions(int(width), int(height)); err != nil {
+		return 0, 0, err
 	}
 	return int(width), int(height), nil
 }
@@ -271,13 +271,18 @@ func winKeyboardEvent(key winKeyboardInput) winInput {
 	return input
 }
 
-func winInject(input winInput) error {
-	inserted, _, err := winSendInput.Call(1, uintptr(unsafe.Pointer(&input)), unsafe.Sizeof(input))
-	runtime.KeepAlive(input)
-	if inserted != 1 {
-		return fmt.Errorf("input injection was blocked; unlock the desktop and ensure the target application is not elevated: %w", winFailure("SendInput", err))
+func winSendInputs(inputs []winInput) (int, error) {
+	inserted, _, err := winSendInput.Call(uintptr(len(inputs)), uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(winInput{}))
+	runtime.KeepAlive(inputs)
+	if int(inserted) != len(inputs) {
+		return int(inserted), fmt.Errorf("input injection was blocked; unlock the desktop and ensure the target application is not elevated: %w", winFailure("SendInput", err))
 	}
-	return nil
+	return int(inserted), nil
+}
+
+func winInject(input winInput) error {
+	_, err := winSendInputs([]winInput{input})
+	return err
 }
 
 func winMove(x, y int) error {
@@ -328,11 +333,6 @@ func winClick(ctx context.Context, down, up uint32) (err error) {
 }
 
 func (b *windowsBackend) Action(ctx context.Context, request protocol.ComputerActionRequest) error {
-	switch request.Action {
-	case "move", "click", "double_click", "drag", "scroll", "key", "type":
-	default:
-		return fmt.Errorf("unsupported computer action %q", request.Action)
-	}
 	done, err := winDesktopThread(ctx)
 	if err != nil {
 		return err
@@ -342,17 +342,14 @@ func (b *windowsBackend) Action(ctx context.Context, request protocol.ComputerAc
 	if err != nil {
 		return err
 	}
+	if err := ValidateAction(&request, width, height); err != nil {
+		return err
+	}
 	if request.Action == "key" {
 		return winChord(ctx, request.Keys)
 	}
 	if request.Action == "type" {
 		return winType(ctx, request.Text)
-	}
-	if request.X == nil || request.Y == nil || *request.X < 0 || *request.Y < 0 || *request.X >= width || *request.Y >= height {
-		return errors.New("mouse coordinates are outside the primary display")
-	}
-	if request.Action == "drag" && (request.ToX == nil || request.ToY == nil || *request.ToX < 0 || *request.ToY < 0 || *request.ToX >= width || *request.ToY >= height) {
-		return errors.New("drag destination is outside the primary display")
 	}
 	down, up, err := winButtonFlags(request.Button)
 	if err != nil {
@@ -380,9 +377,6 @@ func (b *windowsBackend) Action(ctx context.Context, request protocol.ComputerAc
 	case "drag":
 		return winDrag(ctx, *request.X, *request.Y, *request.ToX, *request.ToY, down, up)
 	case "scroll":
-		if request.DeltaX > 1000 || request.DeltaX < -1000 || request.DeltaY > 1000 || request.DeltaY < -1000 {
-			return errors.New("scroll delta exceeds 1000 ticks")
-		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -527,22 +521,43 @@ func winPressKeys(ctx context.Context, resolved []winKeyboardInput, inject func(
 }
 
 func winType(ctx context.Context, text string) error {
-	layout := winActiveLayout()
-	for _, character := range strings.ReplaceAll(text, "\r\n", "\n") {
+	return winTypeText(ctx, text, winActiveLayout(), winSendInputs)
+}
+
+// SendInput inserts one array consecutively in the input stream. Keep the
+// down/up events and UTF-16 surrogate pair of each rune in the same call.
+func winTypeText(ctx context.Context, text string, layout uintptr, send func([]winInput) (int, error)) error {
+	batch := make([]winInput, 0, 64)
+	flush := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Finish a UTF-16 surrogate pair before honoring cancellation, so
-		// cancellation cannot leave a half-written supplementary character.
-		for _, key := range winRuneKeys(character, layout) {
-			if err := winInject(winKeyboardEvent(key)); err != nil {
+		inserted, err := send(batch)
+		if err != nil && inserted%2 == 1 && inserted < len(batch) {
+			// Only the last key-down lacks its matching key-up. Do not
+			// resend text already accepted by Windows.
+			_, releaseErr := send(batch[inserted : inserted+1])
+			return errors.Join(err, releaseErr)
+		}
+		batch = batch[:0]
+		return err
+	}
+	for _, character := range strings.ReplaceAll(text, "\r\n", "\n") {
+		keys := winRuneKeys(character, layout)
+		if len(batch)+2*len(keys) > cap(batch) {
+			if err := flush(); err != nil {
 				return err
 			}
+		}
+		for _, key := range keys {
+			batch = append(batch, winKeyboardEvent(key))
 			key.Flags |= winKeyUp
-			if err := winInject(winKeyboardEvent(key)); err != nil {
-				// A failed release is retried once even if the caller canceled.
-				return errors.Join(err, winInject(winKeyboardEvent(key)))
-			}
+			batch = append(batch, winKeyboardEvent(key))
+		}
+	}
+	if len(batch) > 0 {
+		if err := flush(); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()

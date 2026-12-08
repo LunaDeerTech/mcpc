@@ -90,6 +90,31 @@ The installer reports success only after the new process and version are
 verified; failed upgrades restore the previous binary and service definition
 when available.
 
+### Update Luna from the console
+
+Open the device under **Luna**, then select **客户端版本 → 更新**. The dialog shows the running
+version and the release bundled with this Terra. Choose **远程更新** to update
+an online device. The restart stops processes managed by Luna and disconnects
+its active sessions and tunnels.
+You can close the dialog and return later. Terra confirms success when the
+same device reconnects and reports the target version.
+
+The device downloads the binary for its OS and architecture from its enrolled
+Terra over HTTPS (HTTP also works on loopback). Luna checks the SHA-256 and
+the executable's version before restarting, and keeps its configuration and
+device identity. If the new process fails its local startup checks, the
+installer attempts to restore the previous binary. Local installer diagnostics
+are in `luna-update.log` beside the configuration. If the device loses power
+during replacement, check the log and the local Luna status. An interrupted
+installer may leave an `install.lock` directory requiring manual recovery.
+
+Luna versions that predate panel updates require one manual upgrade using
+the command in the dialog. Panel updates support the installer-managed
+systemd user service, macOS launchd service, and managed background process.
+Foreground runs and custom services can use the manual update instructions.
+Headless macOS LaunchDaemon installations switch back to login mode for
+maintenance. See [Luna startup modes](docs/luna-startup.md).
+
 ### Windows
 
 Windows 10/11 and Windows Server 2016 or newer are supported on amd64 and
@@ -121,8 +146,11 @@ $terra = 'https://mcpc.example.com'
 ```
 
 The installer selects the machine's architecture, downloads and verifies the
-binary, and starts Luna in background mode. These commands also work with
-Terra 0.5.0. If the console still shows an old interface after upgrading Terra,
+binary, registers a per-user Task Scheduler watchdog, and starts Luna. It
+recovers the process after a crash and starts it at desktop logon. For
+headless boot startup use `-StartupMode Boot` from an elevated installer
+for that same account. Earlier Terra installers only start a detached process.
+See [Luna startup modes](docs/luna-startup.md). If the console still shows an old interface after upgrading Terra,
 refresh it with Ctrl+F5. The `/install.sh` command is for macOS/Linux.
 
 For a manual build, use `make build-luna`, or build on Windows directly:
@@ -154,7 +182,8 @@ Failed installer upgrades restore the previous binary when available.
 For the manual steps above, copy the one-time token from the console. The default Windows
 configuration is `%APPDATA%\mcpc-luna\config.json`. Background mode keeps running
 after the terminal closes and writes `luna.log` and `luna.err` beside the config;
-it does not register a Windows service or start automatically at login.
+these manual binary-only steps do not register a startup task. Use the
+PowerShell installer above for automatic recovery and startup.
 For foreground use, run `.\mcpc-luna.exe run` and press Ctrl+C to exit.
 Before upgrading, run `stop`, replace the executable, then run `start`; the
 existing configuration keeps the device identity.
@@ -271,14 +300,44 @@ previous scopes.
 
 The tools are `list_computers`, `computer_status`, `computer_screenshot`, and
 `computer_action`. Actions include moving, clicking, double-clicking, dragging,
-scrolling, key chords, and Unicode text input. Screenshots are native MCP image
-content with unscaled pixel coordinates. The `mount_id` selects the device;
+scrolling, key chords, and Unicode text input. Capture the whole primary display
+or a rectangle at native resolution. A cropped screenshot reports its origin
+so you can convert image positions to click coordinates. Set
+`return_screenshot: true` on an action to get the next frame in the same MCP call.
+The `mount_id` selects the device;
 **desktop access is not confined to the mount directory**.
 
-Supported environments are macOS 12.3+, Windows 10 1607+/Windows Server 2016+
-in an interactive user session, and Linux X11 with XTEST. Linux Wayland is not
-supported in this version. No Python installation is required. Both Terra and
-Luna must be upgraded. See [setup, examples, limits, and platform testing](docs/computer-use.md).
+Luna supports interactive macOS 12.3+ and Windows 10 1607+/Windows Server
+2016+ sessions, Linux X11 with XTEST, and Linux Wayland sessions using Sway
+with an explicitly selected output. See [desktop setup, examples, limits, and
+platform testing](docs/computer-use.md).
+
+### Working with mounted files and processes
+
+`list_mounts` shows the operations available to the current token on each
+mount. For an online execution mount, use the reported OS and shell to choose
+command syntax. The tool list also reflects the token's scopes.
+
+`list_directory` returns up to 100 entries by default (maximum 500).
+`search_files` applies a bare glob such as `*.log` to filenames in every
+subdirectory. Use `**` as a path component to match across directories.
+Continue either operation with the returned `next_cursor` and the same query.
+Search reports skipped files and whether a result, scan or response limit was
+reached. Cursors traverse the live filesystem.
+
+`read_file` accepts byte offsets. Its default SHA-256 covers the complete file.
+For read-only paging use `omit_sha256: true` and the returned `next_offset`.
+File resource URIs return a complete file up to 1 MiB. Use the paged tool for
+larger files. File writes and patches preserve an existing file's ordinary
+permission bits.
+
+`run_command` limits stdout and stderr to 512 KiB each. A confirmed timeout
+returns the captured diagnostics with the tool error. For a managed process,
+pass `next_cursor` from `read_process_output` back as `cursor` for the same
+stream. Each stream retains its most recent 4 MiB. Exited processes report
+their exit code and finish time. Their logs are retained for up to 15 minutes,
+with oldest-first eviction above 64 completed processes or 32 MiB of retained
+log buffers.
 
 ### File patches
 
@@ -334,6 +393,16 @@ Patch execution happens in **Luna**. Deploying a Terra update alone does not
 update this behavior: upgrade and restart each affected Luna as well. After
 upgrading, verify a multi-line patch and read the file back through MCP.
 
+### Inspect a local HTTP response
+
+Use `http_fetch` with the managed process ID and a path such as
+`/health?format=json`. It accepts GET and HEAD. Set `max_bytes` to limit the
+body returned to the client (1–2,097,152 bytes, default 2 MiB). The response
+includes `returned_bytes`, and `truncated` is true if part of the body was
+omitted. UTF-8 text ends at a complete character. For repeated response
+headers, `header_values` contains all values and `headers` contains the first.
+Using `max_bytes` requires a Luna that supports bounded HTTP responses.
+
 ### Public tunnels
 
 Projects can grant a mount the `tunnel` permission and OAuth clients can request the
@@ -346,7 +415,10 @@ secret: anyone who has it can reach the proxied application until the tunnel is
 closed, expires, its managed process is stopped, the mount is removed or loses
 `tunnel` permission, or the Luna is revoked. A temporarily offline Luna yields HTTP
 503 and the same URL becomes usable again when that Luna reconnects while the
-managed process is still running.
+managed process is still running. Terra closes tunnels when Luna reports
+that their process has exited, including after a reconnect. During the
+transition a request can receive HTTP 410 for a process that has just ended;
+subsequent requests to a closed tunnel receive HTTP 404.
 
 Tunnel traffic uses a dedicated outbound Luna WebSocket per upstream connection,
 separate from the MCP/control channel. Terra strips its own session cookie and CSRF

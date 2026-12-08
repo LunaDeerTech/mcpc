@@ -8,6 +8,7 @@ import type {
   KeepAwakeMode,
   KeepAwakeView,
   Luna,
+  LunaUpdateView,
   Mount,
   MCPTokenResult,
   MCPTokenStatus,
@@ -88,7 +89,8 @@ export async function api<T = unknown>(
       headers,
       credentials: "same-origin",
     });
-  } catch {
+  } catch (cause) {
+    if (options.signal?.aborted) throw cause;
     connection.value = "offline";
     throw new APIError("无法连接 Terra，请检查网络后重试。");
   }
@@ -133,6 +135,10 @@ export const updateOAuthSettings = (settings: OAuthSettings) =>
   });
 
 export const listLunas = () => api<Luna[]>("/api/v1/lunas");
+export const getLunaUpdate = (id: string, signal?: AbortSignal) =>
+  api<LunaUpdateView>(`/api/v1/lunas/${id}/update`, { signal });
+export const startLunaUpdate = (id: string) =>
+  api<LunaUpdateView>(`/api/v1/lunas/${id}/update`, { method: "POST" });
 export const createLuna = (name: string) =>
   api<EnrollmentResult>("/api/v1/lunas", {
     method: "POST",
@@ -158,9 +164,9 @@ export const updateLunaKeepAwake = (id: string, mode: KeepAwakeMode) =>
     method: "PATCH",
     body: JSON.stringify({ mode }),
   });
-export const browseLuna = (id: string, absolutePath: string) =>
+export const browseLuna = (id: string, absolutePath: string, cursor?: string) =>
   api<DirectoryResult>(
-    `/api/v1/lunas/${id}/browse?path=${encodeURIComponent(absolutePath)}`,
+    `/api/v1/lunas/${id}/browse?path=${encodeURIComponent(absolutePath)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
   );
 
 export const listProjects = () =>

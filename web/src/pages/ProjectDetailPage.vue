@@ -1120,7 +1120,7 @@ async function destroyTunnel() {
         <p v-if="browseError" class="form-error" role="alert">
           {{ browseError }}
         </p>
-        <DirectoryContents v-if="result" :result="result" />
+        <DirectoryContents v-if="result" :luna-id="browseMount.luna_id" :result="result" />
       </div>
       <template #footer
         ><div class="modal-actions">

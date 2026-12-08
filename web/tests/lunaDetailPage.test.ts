@@ -6,11 +6,13 @@ import LunaDetailPage from "../src/pages/LunaDetailPage.vue";
 import {
   browseLuna,
   listLunas,
+  getLunaUpdate,
+  startLunaUpdate,
   rotateLunaToken,
   updateLunaKeepAwake,
 } from "../src/api";
 import LunaKeepAwakeSettings from "../src/components/LunaKeepAwakeSettings.vue";
-import type { Luna } from "../src/types";
+import type { Luna, LunaUpdateView } from "../src/types";
 
 vi.mock("../src/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/api")>();
@@ -18,6 +20,8 @@ vi.mock("../src/api", async (importOriginal) => {
     ...actual,
     browseLuna: vi.fn(),
     listLunas: vi.fn(),
+    getLunaUpdate: vi.fn(),
+    startLunaUpdate: vi.fn(),
     rotateLunaToken: vi.fn(),
     updateLunaKeepAwake: vi.fn(),
   };
@@ -29,6 +33,22 @@ const AppModalStub = defineComponent({
 });
 
 const lunaID = "96c883fe-60fb-4fdb-b83a-ee47a2e043c3";
+const ready: LunaUpdateView = {
+  state: "ready",
+  can_update: true,
+  current_version: "0.5.0",
+  target_version: "0.6.0",
+};
+const updating: LunaUpdateView = {
+  ...ready,
+  state: "updating",
+  can_update: false,
+};
+const succeeded: LunaUpdateView = {
+  ...updating,
+  state: "succeeded",
+  current_version: "0.6.0",
+};
 const unixUpdate = "curl -fsSL https://terra.example/install.sh | sh";
 const windowsUpdate =
   "& ([scriptblock]::Create((irm 'https://terra.example/install.ps1')))";
@@ -69,6 +89,11 @@ describe("LunaDetailPage platform commands", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(getLunaUpdate).mockResolvedValue({
+      ...ready,
+      state: "unavailable",
+      can_update: false,
+    });
     writeText.mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -138,6 +163,143 @@ describe("LunaDetailPage platform commands", () => {
       expect(wrapper.get(".directory-result").text()).toContain("此目录为空");
     },
   );
+
+  it("loads the next directory page without losing previous entries", async () => {
+    const browse = vi.mocked(browseLuna);
+    browse.mockResolvedValueOnce({
+      path: ".", canonical_mount_path: "/srv/data",
+      entries: [{ name: "alpha", directory: true }], next_cursor: "first-page",
+    }).mockResolvedValueOnce({
+      path: ".", canonical_mount_path: "/srv/data",
+      entries: [{ name: "bravo", directory: true }],
+    });
+    const wrapper = await mountPage({ os: "linux" });
+    await wrapper.get("#browse-path").setValue("/srv/data");
+    await wrapper.get(".browse-form").trigger("submit");
+    await flushPromises();
+    const result = wrapper.get(".directory-result");
+    await result.findAll("button").find((b) => b.text() === "加载更多")!.trigger("click");
+    await flushPromises();
+    expect(browse).toHaveBeenCalledWith(lunaID, "/srv/data", "first-page");
+    expect(result.findAll(".file-name").map((el) => el.text())).toEqual(["alpha", "bravo"]);
+    expect(result.text()).not.toContain("加载更多");
+  });
+
+  it("starts one update, waits for the device to report the target version, and stops polling", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getLunaUpdate)
+        .mockResolvedValueOnce(ready)
+        .mockResolvedValue(succeeded);
+      let accepted!: (view: LunaUpdateView) => void;
+      vi.mocked(startLunaUpdate).mockReturnValue(
+        new Promise((resolve) => {
+          accepted = resolve;
+        }),
+      );
+      const wrapper = await mountPage();
+      await wrapper.get('[aria-label="更新 Luna 客户端"]').trigger("click");
+      await flushPromises();
+      const start = wrapper
+        .findAll("button")
+        .find((el) => el.text() === "远程更新")!;
+      await start.trigger("click");
+      await start.trigger("click");
+      expect(start.attributes("disabled")).toBeDefined();
+      expect(startLunaUpdate).toHaveBeenCalledTimes(1);
+      expect(startLunaUpdate).toHaveBeenCalledWith(lunaID);
+      accepted(updating);
+      await flushPromises();
+      expect(wrapper.text()).toContain("等待 Luna");
+      expect(wrapper.get(".version-value").text()).toContain("0.5.0");
+      await vi.advanceTimersByTimeAsync(2000);
+      await flushPromises();
+      expect(wrapper.text()).toContain("更新成功");
+      expect(wrapper.get(".version-value").text()).toContain("0.6.0");
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(getLunaUpdate).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])(
+    "only offers manual retry when an unconfirmed update remains eligible: %s",
+    async (canUpdate) => {
+      vi.mocked(getLunaUpdate).mockResolvedValue({
+        ...ready,
+        state: "unconfirmed",
+        can_update: canUpdate,
+        message: "等待设备重新连接。",
+      });
+      const wrapper = await mountPage();
+      await wrapper.get('[aria-label="更新 Luna 客户端"]').trigger("click");
+      await flushPromises();
+      expect(wrapper.text()).toContain("更新结果待确认");
+      expect(wrapper.text()).toContain("等待设备重新连接");
+      expect(wrapper.text().includes("由 Luna 托管的进程")).toBe(canUpdate);
+      const retry = wrapper
+        .findAll("button")
+        .find((button) => button.text() === "重试更新");
+      expect(Boolean(retry)).toBe(canUpdate);
+      const refresh = wrapper.get('.notice[role="status"] button');
+      await refresh.trigger("click");
+      await flushPromises();
+      expect(getLunaUpdate).toHaveBeenCalledTimes(2);
+      expect(startLunaUpdate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("recovers from a lost POST acknowledgement by reading status without resending", async () => {
+    vi.mocked(getLunaUpdate)
+      .mockResolvedValueOnce(ready)
+      .mockResolvedValue(updating);
+    vi.mocked(startLunaUpdate).mockRejectedValue(new Error("连接中断"));
+    const wrapper = await mountPage();
+    await wrapper.get('[aria-label="更新 Luna 客户端"]').trigger("click");
+    await flushPromises();
+    await wrapper
+      .findAll("button")
+      .find((button) => button.text() === "远程更新")!
+      .trigger("click");
+    await flushPromises();
+    const alert = wrapper.get('.error-banner[role="alert"]');
+    expect(alert.text()).toContain("连接中断");
+    expect(
+      wrapper.findAll("button").some((button) => button.text() === "远程更新"),
+    ).toBe(false);
+    await alert.get("button").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("等待 Luna");
+    expect(startLunaUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads in-progress status on reopening and discards an older in-flight read", async () => {
+    let delayed!: (view: LunaUpdateView) => void;
+    vi.mocked(getLunaUpdate)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          delayed = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(updating);
+    const wrapper = await mountPage();
+    const open = wrapper.get('[aria-label="更新 Luna 客户端"]');
+    await open.trigger("click");
+    const firstSignal = vi.mocked(getLunaUpdate).mock.calls[0][1];
+    await wrapper
+      .findAll("button")
+      .find((button) => button.text() === "关闭")!
+      .trigger("click");
+    expect(firstSignal?.aborted).toBe(true);
+    await open.trigger("click");
+    await flushPromises();
+    delayed(succeeded);
+    await flushPromises();
+    expect(wrapper.text()).toContain("等待 Luna");
+    expect(wrapper.text()).not.toContain("更新成功");
+    expect(wrapper.get(".version-value").text()).toContain("0.5.0");
+  });
 
   it("defaults a Windows device to PowerShell and copies the selected platform command", async () => {
     const wrapper = await mountPage({

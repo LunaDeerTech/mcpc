@@ -21,7 +21,7 @@ type ComputerActionRequest struct {
 	Button string   `json:"button,omitempty" jsonschema:"left (default), middle, or right"`
 	DeltaX int      `json:"delta_x,omitempty" jsonschema:"horizontal scroll ticks; positive scrolls right"`
 	DeltaY int      `json:"delta_y,omitempty" jsonschema:"vertical scroll ticks; positive scrolls down"`
-	Keys   []string `json:"keys,omitempty" jsonschema:"key chord: ctrl, alt, shift, meta, enter, tab, escape, backspace, delete, space, arrows, home, end, pageup, pagedown, f1-f12, or a single ASCII letter/digit"`
+	Keys   []string `json:"keys,omitempty" jsonschema:"key chord: ctrl/control, alt/option, shift, meta/cmd/command/win/super, enter/return, tab, escape/esc, backspace, delete/del, space, arrows (left or ArrowLeft etc.), home, end, pageup/pgup, pagedown/pgdn, f1-f12, or a single ASCII letter/digit"`
 	Text   string   `json:"text,omitempty" jsonschema:"Unicode text to type; maximum 16384 UTF-8 bytes"`
 }
 
@@ -31,6 +31,38 @@ type ComputerScreenshot struct {
 	Width           int    `json:"width"`
 	Height          int    `json:"height"`
 	CoordinateSpace string `json:"coordinate_space"`
+	OriginX         int    `json:"origin_x,omitempty"`
+	OriginY         int    `json:"origin_y,omitempty"`
+}
+
+// ComputerRegion is a rectangle in unscaled, primary-display pixels.
+type ComputerRegion struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// Crops use a distinct wire operation so an older Luna can never silently
+// send the entire screen for a region request.
+const ComputerScreenshotRegion = "computer_screenshot_region"
+
+const ComputerActionObserve = "computer_action_observe"
+
+type ComputerActionResult struct {
+	Action          string              `json:"action"`
+	Completed       bool                `json:"completed"`
+	Screenshot      *ComputerScreenshot `json:"screenshot,omitempty"`
+	ScreenshotError string              `json:"screenshot_error,omitempty"`
+}
+
+type ComputerScreenshotRequest struct {
+	Region *ComputerRegion `json:"region,omitempty" jsonschema:"optional rectangle on the primary display in pixels (x and y from the top left; positive width and height)"`
+}
+
+type ComputerRequest struct {
+	ComputerActionRequest
+	ComputerScreenshotRequest
 }
 
 const MaxComputerImageBytes = 4 << 20

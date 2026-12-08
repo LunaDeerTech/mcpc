@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/LunaDeerTech/mcpc/internal/protocol"
 )
 
 func TestTunnelPaginationAndInactiveDeletion(t *testing.T) {
@@ -121,5 +123,54 @@ func TestTunnelPaginationAndInactiveDeletion(t *testing.T) {
 
 	if err := s.DeleteTunnel("missing-tunnel"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing tunnel deletion should return sql.ErrNoRows, got %v", err)
+	}
+}
+
+func TestTunnelReconciliationPreservesFreshAndRunningTargets(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "tunnels.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	project, err := s.CreateProject("project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := s.CreateLuna("Luna")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount, err := s.AddMountWithMetadata(project.ID, device.Luna.ID, t.TempDir(), "local", "", true, false, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, test := range []struct {
+		process string
+		created time.Time
+		closed  bool
+	}{
+		{"running", cutoff.Add(-time.Hour), false},
+		{"missing", cutoff.Add(-time.Hour), true},
+		{"starting", cutoff.Add(time.Minute), false},
+		{"stopped", cutoff.Add(time.Minute), true},
+	} {
+		tunnel, err := s.CreateTunnel(project.ID, mount.ID, device.Luna.ID, test.process, 1234, time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DB().Exec("UPDATE tunnels SET created_at=? WHERE id=?", test.created.UTC().Format(time.RFC3339Nano), tunnel.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReconcileLunaTunnels(t.Context(), device.Luna.ID, cutoff, []protocol.ProcessInfo{{ID: "running", Running: true}, {ID: "stopped"}}); err != nil {
+			t.Fatal(err)
+		}
+		tunnel, err = s.GetTunnel(tunnel.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (tunnel.ClosedAt != nil) != test.closed {
+			t.Errorf("process %s: expected closed %v, got %v", test.process, test.closed, tunnel.ClosedAt)
+		}
 	}
 }

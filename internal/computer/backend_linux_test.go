@@ -31,8 +31,10 @@ func TestX11SessionDiagnostics(t *testing.T) {
 	}
 	t.Setenv("XDG_SESSION_TYPE", "wayland")
 	t.Setenv("DISPLAY", ":0")
+	t.Setenv("MCPC_SWAY_OUTPUT", "")
+	b = newBackend()
 	status, err = b.Status(context.Background())
-	if err != nil || !strings.Contains(status.Reason, "Wayland") {
+	if err != nil || status.Backend != "wayland-sway" || status.CaptureAvailable || status.InputAvailable || !strings.Contains(status.Reason, "Wayland") {
 		t.Fatalf("Wayland status = %+v, %v", status, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

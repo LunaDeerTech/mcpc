@@ -1,5 +1,5 @@
 // Luna's private native helper. JSON is read once from stdin and one JSON result
-// is written to stdout. Do not log screenshot contents or typed text.
+// or a raw PNG is written to stdout. Do not log screenshot contents or typed text.
 import Foundation
 import CoreGraphics
 import ApplicationServices
@@ -30,7 +30,6 @@ struct Status: Encodable {
 }
 struct Response: Encodable {
     var status: Status? = nil
-    var png: Data? = nil
     var error: String? = nil
 }
 
@@ -136,12 +135,14 @@ let modifierFlags: [String: CGEventFlags] = ["meta":.maskCommand, "shift":.maskS
 // Resolve ASCII shortcut names through the active keyboard layout. Named keys
 // use hardware-independent semantics, while letters/digits follow what the user
 // sees on their keyboard (including Shift for digits on AZERTY layouts).
-func resolvedKey(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
+@MainActor func resolvedKey(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
     guard let special = keyCodes[name] else { throw DesktopError("Unsupported key name: \(name)") }
     guard name.utf8.count == 1 else { return (special, []) }
-    let sources = [TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue(),
-                   TISCopyCurrentASCIICapableKeyboardLayoutInputSource().takeRetainedValue()]
-    for inputSource in sources {
+    // Carbon input source APIs must be used on the main thread. A session
+    // can lose its input source while the helper is running (e.g. logout).
+    let sources: [Unmanaged<TISInputSource>?] = [TISCopyCurrentKeyboardLayoutInputSource(),
+                                                 TISCopyCurrentASCIICapableKeyboardLayoutInputSource()]
+    for inputSource in sources.compactMap({ $0?.takeRetainedValue() }) {
         guard let property = TISGetInputSourceProperty(inputSource, kTISPropertyUnicodeKeyLayoutData) else { continue }
         let data = unsafeBitCast(property, to: CFData.self)
         guard let bytes = CFDataGetBytePtr(data) else { continue }
@@ -178,7 +179,7 @@ func point(_ x: Int?, _ y: Int?, _ status: Status) throws -> CGPoint {
                    y: bounds.minY + CGFloat(y) * bounds.height / CGFloat(status.height))
 }
 
-func perform(_ action: Action) throws {
+@MainActor func perform(_ action: Action) throws {
     let status = desktopStatus()
     guard status.input_available else { throw DesktopError(status.reason ?? "Desktop input is unavailable") }
     try cancellation.check()
@@ -227,13 +228,14 @@ func perform(_ action: Action) throws {
     case "click", "double_click":
         let position = try point(action.x, action.y, status)
         try mouse(.mouseMoved, button, position)
-        for click in 1...(action.action == "double_click" ? 2 : 1) {
+        let clicks = action.action == "double_click" ? 2 : 1
+        for click in 1...clicks {
             try mouse(down, button, position, clicks: Int64(click))
             heldButton = (button, up)
             try pause(0.025)
             try mouse(up, button, position, clicks: Int64(click))
             heldButton = nil
-            if click == 1 { try pause(0.05) }
+            if click < clicks { try pause(0.05) }
         }
     case "drag":
         let start = try point(action.x, action.y, status), end = try point(action.to_x, action.to_y, status)
@@ -248,17 +250,21 @@ func perform(_ action: Action) throws {
         try mouse(up, button, end)
         heldButton = nil
     case "scroll":
-        try mouse(.mouseMoved, button, point(action.x, action.y, status))
+        let position = try point(action.x, action.y, status)
+        try mouse(.mouseMoved, button, position)
         let x = action.delta_x ?? 0, y = action.delta_y ?? 0
-        guard x >= -1000 && x <= 1000 && y >= -1000 && y <= 1000 else { throw DesktopError("Scroll delta is too large") }
+        guard x >= -100 && x <= 100 && y >= -100 && y <= 100 else { throw DesktopError("Scroll delta is too large") }
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: Int32(-y), wheel2: Int32(-x), wheel3: 0) else { throw DesktopError("Cannot create scroll event") }
+        try cancellation.check()
+        event.location = position
         event.flags = []
         event.post(tap: .cghidEventTap)
     case "key":
         guard let keys = action.keys, !keys.isEmpty, keys.count <= 8 else { throw DesktopError("Invalid key chord") }
+        // Resolve the entire chord before posting its first key.
+        let resolved = try keys.map { try resolvedKey($0) }
         var flags: CGEventFlags = []
-        for name in keys {
-            let (code, requiredFlags) = try resolvedKey(name)
+        for (name, (code, requiredFlags)) in zip(keys, resolved) {
             let previous = flags
             flags.formUnion(requiredFlags)
             if let modifier = modifierFlags[name] { flags.formUnion(modifier) }
@@ -323,10 +329,14 @@ Task {
         let request = try JSONDecoder().decode(Request.self, from: data)
         switch request.operation {
         case "status": respond(Response(status: desktopStatus()))
-        case "screenshot": respond(Response(png: try await screenshot()))
+        case "screenshot":
+            let png = try await screenshot()
+            try cancellation.check()
+            FileHandle.standardOutput.write(png)
+            exit(0)
         case "action":
             guard let action = request.action else { throw DesktopError("Missing computer action") }
-            try perform(action)
+            try await MainActor.run { try perform(action) }
             respond(Response())
         default: throw DesktopError("Unknown computer helper operation")
         }
@@ -334,4 +344,7 @@ Task {
         respond(Response(error: String(describing: error)))
     }
 }
-dispatchMain()
+// Keep the main OS thread pumping its run loop for Carbon keyboard services.
+// The port keeps an otherwise idle command-line run loop alive until respond exits.
+RunLoop.main.add(Port(), forMode: .default)
+RunLoop.main.run()

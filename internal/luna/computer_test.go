@@ -53,7 +53,7 @@ func runtimeComputerRequest(payload string) protocol.Request {
 
 func TestRuntimeComputerPermissionAndIdentity(t *testing.T) {
 	r, backend := newRuntimeComputer(t)
-	for _, operation := range []string{"computer_status", "computer_screenshot", "computer_action"} {
+	for _, operation := range []string{"computer_status", "computer_screenshot", protocol.ComputerScreenshotRegion, "computer_action", protocol.ComputerActionObserve} {
 		t.Run(operation, func(t *testing.T) {
 			request := runtimeComputerRequest(`{"action":"type","text":"hello"}`)
 			request.Permissions = map[string]bool{"read": true, "write": true, "execute": true}

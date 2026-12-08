@@ -5,6 +5,8 @@ package computer
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -106,5 +108,61 @@ func TestWindowsUnicodeUsesUTF16SurrogatePairs(t *testing.T) {
 				t.Fatalf("%q: UTF-16 unit %d = %+v", test.character, i, key)
 			}
 		}
+	}
+}
+
+func TestWindowsTypingBatchesWholeCharacters(t *testing.T) {
+	text := strings.Repeat("a", 31) + "😀中"
+	var batches []int
+	var downs []uint16
+	err := winTypeText(context.Background(), text, 0, func(events []winInput) (int, error) {
+		batches = append(batches, len(events))
+		for i := 0; i < len(events); i += 2 {
+			down := *(*winKeyboardInput)(unsafe.Pointer(&events[i].Data))
+			up := *(*winKeyboardInput)(unsafe.Pointer(&events[i+1].Data))
+			if down.Flags != winKeyUnicode || up.Flags != winKeyUnicode|winKeyUp || up.Scan != down.Scan {
+				t.Fatalf("expected one Unicode key down/up pair, got %+v followed by %+v", down, up)
+			}
+			downs = append(downs, down.Scan)
+		}
+		return len(events), nil
+	})
+	if err != nil || !slices.Equal(batches, []int{62, 6}) || !slices.Equal(downs[31:], []uint16{0xD83D, 0xDE00, 0x4E2D}) {
+		t.Fatalf("unexpected batches %v, UTF-16 units %v, error %v", batches, downs, err)
+	}
+}
+
+func TestWindowsTypingPartialSendReleasesWithoutRetyping(t *testing.T) {
+	for _, accepted := range []int{0, 2, 3} {
+		blocked := errors.New("injection blocked")
+		calls := 0
+		err := winTypeText(context.Background(), "a中bc", 0, func(events []winInput) (int, error) {
+			calls++
+			if calls == 1 {
+				return accepted, blocked
+			}
+			key := *(*winKeyboardInput)(unsafe.Pointer(&events[0].Data))
+			if len(events) != 1 || key.Scan != '中' || key.Flags != winKeyUnicode|winKeyUp {
+				t.Fatalf("accepted %d: expected only a release for 中, got %+v", accepted, events)
+			}
+			return 1, nil
+		})
+		if !errors.Is(err, blocked) || calls != 1+accepted%2 {
+			t.Fatalf("accepted %d: got %d calls and error %v", accepted, calls, err)
+		}
+	}
+}
+
+func TestWindowsTypingCanceledBetweenBatches(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	err := winTypeText(ctx, strings.Repeat("😀", 40), 0, func(events []winInput) (int, error) {
+		calls++
+		cancel()
+		return len(events), nil
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled text used %d calls, got %v", calls, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -271,7 +272,37 @@ func stopInstance(configPath string) error {
 
 // Stop asks the configured Luna process to exit and escalates only after the
 // same PID and configuration have been revalidated.
-func Stop(configPath string) error { return stopInstance(configPath) }
+func Stop(configPath string) error {
+	if err := setLoginWatchPaused(configPath, true); err != nil {
+		return err
+	}
+	return stopInstance(configPath)
+}
+
+// An explicit stop pauses the Windows installation watchdog until a user
+// explicitly starts Luna again. An unexpected process exit leaves no marker.
+func setLoginWatchPaused(configPath string, paused bool) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	config, err := normalizeConfigPath(configPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(config + ".watch.ps1"); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	marker := config + ".watch-paused"
+	if paused {
+		return os.WriteFile(marker, nil, 0600)
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 func Start(configPath, version, executable string) (int, error) {
 	if strings.TrimSpace(executable) == "" {
@@ -307,7 +338,7 @@ func Start(configPath, version, executable string) (int, error) {
 		status, err = Status(configPath, version)
 		if err == nil && status.Running && status.PID == pid {
 			if state, stateErr := readInstanceState(status.StatePath); stateErr == nil && state.PID == pid {
-				return status.PID, nil
+				return status.PID, setLoginWatchPaused(configPath, false)
 			}
 		}
 		if err == nil && status.Running && status.PID != pid {
@@ -328,7 +359,7 @@ func Start(configPath, version, executable string) (int, error) {
 	}
 	if status.Running && status.PID == pid {
 		if state, stateErr := readInstanceState(status.StatePath); stateErr == nil && state.PID == pid {
-			return status.PID, nil
+			return status.PID, setLoginWatchPaused(configPath, false)
 		}
 	}
 	if status.Running && status.PID != pid {

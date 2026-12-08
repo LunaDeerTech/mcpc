@@ -148,6 +148,7 @@ func detachedRunCommand(executable, configPath string) (*exec.Cmd, logCloser, er
 		return nil, nil, err
 	}
 	cmd := exec.Command(executable, "run", "--config", configPath)
+	cmd.Env = append(os.Environ(), "MCPC_LUNA_BACKGROUND_CONFIG="+configPath)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP, HideWindow: true}
 	return cmd, &multiCloser{files: []*os.File{stdout, stderr}}, nil

@@ -404,7 +404,14 @@ func startChaosStressAgent(parent context.Context, conn *websocket.Conn, dispatc
 					return
 				case <-time.After(25 * time.Millisecond):
 				}
-				result, _ := json.Marshal(map[string]any{"fake_luna": true, "operation": env.Operation, "content": "sample", "exit_code": 0})
+				var sample any = map[string]any{"fake_luna": true, "operation": env.Operation}
+				switch env.Operation {
+				case "read_file":
+					sample = protocol.FileResult{Path: "file.txt", Encoding: "utf8", Size: 6, Content: "sample"}
+				case "run_command":
+					sample = protocol.CommandResult{ExitCode: 0}
+				}
+				result, _ := json.Marshal(sample)
 				payload, _ := json.Marshal(protocol.Response{OK: true, Payload: result})
 				response, _ := json.Marshal(protocol.Envelope{Version: protocol.Version, Type: protocol.TypeResponse, RequestID: env.RequestID, Operation: env.Operation, Payload: payload})
 				_ = conn.Write(ctx, websocket.MessageText, response)

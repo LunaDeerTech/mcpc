@@ -9,6 +9,7 @@ param(
     [ValidateSet('Logon', 'Boot')][string]$StartupMode
 )
 $ErrorActionPreference = 'Stop'
+if ($PanelUpdate) { Write-Host "Panel update $PanelUpdate started (installer PID $PID)." }
 $Terra = $Terra.TrimEnd('/')
 if (!$Terra -and !$PanelUpdate) { throw 'Terra URL is required' }
 $architecture = $env:PROCESSOR_ARCHITEW6432
@@ -134,6 +135,7 @@ if ($PanelUpdate) {
         [IO.File]::ReadAllText((Join-Path $lock 'owner')) -cne $PanelUpdate) {
         throw 'Invalid staged panel update'
     }
+    Write-Host 'Validated the staged update and installer lock.'
 } else {
     New-Item -ItemType Directory -Path (Split-Path -Parent $Config) -Force | Out-Null
     New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null
@@ -191,6 +193,7 @@ try {
         $process = [Diagnostics.Process]::GetProcessById($PanelPID)
         try {
             if (![string]::Equals($process.MainModule.FileName, $binary, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected Luna executable' }
+            Write-Host "Stopping verified Luna PID $PanelPID."
             $process.Kill()
             $stopped = $true
             if (!$process.WaitForExit(10000)) { throw 'Unable to stop the previous Luna process' }
@@ -203,11 +206,13 @@ try {
     if (Test-Path -LiteralPath $binary) { Move-Item -LiteralPath $binary -Destination $backup }
     $replaced = $true
     Move-Item -LiteralPath $download -Destination $binary
+    if ($PanelUpdate) { Write-Host "Installed Luna $expectedVersion; checking the scheduled task." }
     if ($Token) {
         & $binary enroll --terra $Terra --token $Token --config $Config
         if ($LASTEXITCODE -ne 0) { throw 'Luna enrollment failed' }
     }
     Install-LunaWatch
+    if ($PanelUpdate) { Write-Host "Starting Luna via task '$taskName'." }
     $state = Start-InstalledLuna
     Write-Host "Luna $expectedVersion is running (pid $($state.pid))."
     Write-Host "Configuration: $Config"
@@ -215,6 +220,7 @@ try {
     $installed = $true
 } catch {
     $failure = $_
+    if ($PanelUpdate) { Write-Warning ("Panel update failed: " + $failure.Exception.Message) }
     [IO.File]::Delete((Join-Path $lock 'start-ready'))
     if ($PanelUpdate) {
         # Keep detailed errors in the local installer log, not in control frames.

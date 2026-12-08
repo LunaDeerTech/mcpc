@@ -3,6 +3,7 @@
 package terra
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -222,6 +223,83 @@ if ($mode -eq 'Boot') {
 	if !server.broker.Online(enrollment.Luna.ID) {
 		t.Fatal("re-enrolled Luna did not reconnect to Terra")
 	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		// Read only the test device's lifecycle and updater diagnostics.
+		// Enrollment configuration and raw environment variables are private.
+		redact := strings.NewReplacer(enrollment.Token, "[redacted]", rotated.Token, "[redacted]",
+			previous.Config.PrivateKey, "[redacted]", reenrolled.Config.PrivateKey, "[redacted]")
+		query := regexp.MustCompile(`(?i)(signature|nonce|token)=[^&\s"]+`)
+		cfgDir := filepath.Dir(config)
+		state, err := luna.Status(config, "")
+		t.Logf("Windows device online=%v running=%v PID=%d version=%q statusError=%v", server.broker.Online(enrollment.Luna.ID), state.Running, state.PID, state.Version, err)
+		dbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		job, jobErr := server.store.LastLunaUpdate(dbCtx, enrollment.Luna.ID)
+		cancel()
+		t.Logf("Windows update job=%s target=%s state=%s error=%v", job.ID, job.Target, job.State, jobErr)
+		task, err := runPS("$t = Get-ScheduledTask -TaskPath '\\' -TaskName " + powerShellQuote(matches[1]) + "; $info = Get-ScheduledTaskInfo -InputObject $t; [ordered]@{state=[string]$t.State; trigger=$t.Triggers[0].CimClass.CimClassName; principal=$t.Principal.UserId; mode=[string]$t.Principal.LogonType; lastResult=$info.LastTaskResult} | ConvertTo-Json -Compress")
+		t.Logf("Windows task %s queryError=%v", strings.TrimSpace(task), err)
+		stages, _ := filepath.Glob(filepath.Join(installDir, ".mcpc-update-*"))
+		for _, dir := range append([]string{cfgDir, installDir, filepath.Join(cfgDir, "install.lock")}, stages...) {
+			entries, err := os.ReadDir(dir)
+			var names []string
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			t.Logf("Windows directory %s entries=%v error=%v", filepath.Base(dir), names, err)
+		}
+		for _, path := range []string{filepath.Join(cfgDir, "luna-update.log"), filepath.Join(cfgDir, "luna-watch.log"), filepath.Join(cfgDir, "luna.err"), filepath.Join(cfgDir, "luna.log"), config + ".update-failure"} {
+			data, err := os.ReadFile(path)
+			size := len(data)
+			safe := query.ReplaceAllString(redact.Replace(string(data)), "$1=[redacted]")
+			if len(safe) > 2400 {
+				safe = safe[len(safe)-2400:]
+			}
+			t.Logf("Windows %s bytes=%d error=%v tail=%q", filepath.Base(path), size, err, safe)
+		}
+	})
+	t.Run("headless boot registration", func(t *testing.T) {
+		if os.Getenv("MCPC_TEST_WINDOWS_BOOT") != "1" {
+			t.Skip("requires an elevated disposable Windows test account")
+		}
+		probe, err := runPS("([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(probe), "True") {
+			t.Fatal("MCPC_TEST_WINDOWS_BOOT=1 requires an already elevated test account for Boot registration")
+		}
+		prior, err := luna.Status(config, oldVersion)
+		if err != nil || !prior.Running {
+			t.Fatalf("previous login task: %+v %v", prior, err)
+		}
+		t.Cleanup(func() {
+			if out, err := run("", "Logon"); err != nil {
+				t.Errorf("restore login task for panel update test: %v\n%s", err, out)
+			}
+		})
+		if out, err := run("", "Boot"); err != nil {
+			t.Fatalf("Boot install: %v\n%s", err, out)
+		}
+		bootState, err := luna.Status(config, oldVersion)
+		if err != nil || !bootState.Running || bootState.PID == prior.PID {
+			t.Fatalf("Boot mode PID: %+v %v", bootState, err)
+		}
+		identity, err := luna.Load(config, oldVersion)
+		if err != nil || identity.Config.PrivateKey != reenrolled.Config.PrivateKey || identity.Config.LunaID != reenrolled.Config.LunaID {
+			t.Fatal("Boot mode changed identity")
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for !server.broker.Online(enrollment.Luna.ID) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !server.broker.Online(enrollment.Luna.ID) {
+			t.Fatal("Boot task did not reconnect")
+		}
+		checkTask(t, "Boot", bootState.PID)
+	})
 	if err := os.WriteFile(manifest, []byte(strings.Repeat("0", 64)+"  "+artifactName+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -276,8 +354,7 @@ if ($mode -eq 'Boot') {
 			break // The new agent authenticated and the detached installer exited its critical section.
 		}
 		if view.State == "failed" || time.Now().After(deadline) {
-			log, _ := os.ReadFile(filepath.Join(filepath.Dir(config), "luna-update.log"))
-			t.Fatalf("panel upgrade: %+v\n%s", view, log)
+			t.Fatalf("panel upgrade: %+v", view)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -295,38 +372,5 @@ if ($mode -eq 'Boot') {
 	if err != nil || after.Config.PrivateKey != reenrolled.Config.PrivateKey || after.Config.LunaID != reenrolled.Config.LunaID {
 		t.Fatal("panel update failed to preserve device credentials")
 	}
-	t.Run("headless boot registration", func(t *testing.T) {
-		if os.Getenv("MCPC_TEST_WINDOWS_BOOT") != "1" {
-			t.Skip("requires an elevated disposable Windows test account")
-		}
-		probe, err := runPS("([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(probe), "True") {
-			t.Fatal("MCPC_TEST_WINDOWS_BOOT=1 requires an already elevated test account for Boot registration")
-		}
-		if out, err := run("", "Boot"); err != nil {
-			t.Fatalf("Boot install: %v\n%s", err, out)
-		}
-		bootState, err := luna.Status(config, targetVersion)
-		if err != nil || !bootState.Running || bootState.PID == newStatus.PID {
-			t.Fatalf("Boot mode PID: %+v %v", bootState, err)
-		}
-		identity, err := luna.Load(config, targetVersion)
-		if err != nil || identity.Config.PrivateKey != after.Config.PrivateKey || identity.Config.LunaID != after.Config.LunaID {
-			t.Fatal("Boot mode changed identity")
-		}
-		deadline := time.Now().Add(15 * time.Second)
-		for !server.broker.Online(enrollment.Luna.ID) && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !server.broker.Online(enrollment.Luna.ID) {
-			t.Fatal("Boot task did not reconnect")
-		}
-		checkTask(t, "Boot", bootState.PID)
-		if out, err := run("", "Logon"); err != nil {
-			t.Fatalf("restore logon: %v\n%s", err, out)
-		}
-	})
+
 }

@@ -4,6 +4,8 @@ param(
     [string]$Account, [string]$Root, [string]$Terra, [int]$LunaPid
 )
 $ErrorActionPreference = 'Stop'
+# A PowerShell 7 Actions shell can pass its own module path to WinPS 5.1.
+$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
 if ($Account -notmatch '^mcpct[0-9a-f]{12}$' -or (Split-Path $Root -Parent) -ne $env:ProgramData -or (Split-Path $Root -Leaf) -notlike 'mcpc-boot-test-*') {
     throw 'Invalid disposable Windows fixture'
 }
@@ -13,7 +15,12 @@ $bootstrap = Join-Path $Root 'bootstrap.ps1'
 $result = Join-Path $Root 'result'
 if ($Step -eq 'Install') {
     $password = [guid]::NewGuid().ToString('N') + 'Aa!7'
-    $user = New-LocalUser -Name $Account -Password (ConvertTo-SecureString $password -AsPlainText -Force) -PasswordNeverExpires
+    $secure = [Security.SecureString]::new()
+    try {
+        foreach ($character in $password.ToCharArray()) { $secure.AppendChar($character) }
+        $secure.MakeReadOnly()
+        $user = New-LocalUser -Name $Account -Password $secure -PasswordNeverExpires
+    } finally { $secure.Dispose() }
     Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
     & icacls.exe $Root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Unable to secure the disposable boot test directory' }

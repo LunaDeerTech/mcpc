@@ -69,7 +69,7 @@ jobs:
           MCPC_TEST_NATIVE_TOOLS: "1"
           MCPC_TEST_REQUIRE_DESKTOP: "1"
           XDG_SESSION_TYPE: x11
-        run: python .github/report-test.py xvfb-run -a go test ./internal/terra -run '^TestNativeLunaTools$' -count=1 -timeout 5m -v
+        run: python .github/report-test.py xvfb-run -a -s "-screen 0 1280x1024x24 -nolisten tcp -noreset" go test ./internal/terra -run '^TestNativeLunaTools$' -count=1 -timeout 5m -v
       - name: Exercise native macOS login and headless services
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.go.outcome == 'success' }}
         env:

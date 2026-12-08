@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -68,13 +69,19 @@ func TestWindowsInstallerEnrollUpgradeRotateAndRejectBadChecksum(t *testing.T) {
 	installDir := filepath.Join(dir, "install with spaces")
 	// Discover only the task belonging to this temporary config. The scheduler
 	// must release the task before Go removes the fixture's directories.
-	watchTask := `Get-ScheduledTask -TaskPath '\' -TaskName 'MCPC Luna *' -ErrorAction SilentlyContinue | Where-Object { $_.Actions.Arguments -and $_.Actions.Arguments.Contains(` + powerShellQuote(config+".watch.ps1") + `) }`
+	// Get-ScheduledTask -TaskName does not guarantee wildcard expansion.
+	// Compare whole configuration paths after expanding Windows short names.
+	watchTask := `Get-ScheduledTask -TaskPath '\' | Where-Object {
+		$_.TaskName -like 'MCPC Luna *' -and $_.Actions.Count -eq 1 -and
+		$_.Actions[0].Arguments -match ' -Config "([^"]+)"$' -and
+		[IO.Path]::GetFullPath($Matches[1]) -eq [IO.Path]::GetFullPath(` + powerShellQuote(config) + `)
+	}`
 	runPS := func(script string) (string, error) {
 		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; "+script).CombinedOutput()
 		return string(out), err
 	}
 	t.Cleanup(func() {
-		_, err := runPS("$t = " + watchTask + "; if ($t) { Stop-ScheduledTask -InputObject $t; Unregister-ScheduledTask -InputObject $t -Confirm:$false }")
+		_, err := runPS("foreach ($t in @(" + watchTask + ")) { Stop-ScheduledTask -InputObject $t; Unregister-ScheduledTask -InputObject $t -Confirm:$false }")
 		if err != nil {
 			t.Error("clean up fixture task:", err)
 		}
@@ -114,12 +121,36 @@ if (!$script:InstallerRequested) { throw 'Console command did not download the i
 		output, err := exec.Command("powershell.exe", args...).CombinedOutput()
 		return string(output), err
 	}
-	if output, err := run(enrollment.Token); err != nil {
+	output, err := run(enrollment.Token)
+	if err != nil {
 		t.Fatalf("install: %v\n%s", err, output)
 	}
-	if out, err := runPS("$t = @(" + watchTask + "); if ($t.Count -ne 1 -or $t[0].Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or $t[0].Principal.RunLevel -ne 'Limited' -or $t[0].State -ne 'Running') { throw 'missing active per-user logon watcher' }"); err != nil {
-		t.Fatalf("validate registered task: %v\n%s", err, out)
+	matches := regexp.MustCompile(`(?m)^Startup: Logon \(Task Scheduler: (MCPC Luna [^()\r\n]+)\)\r?$`).FindStringSubmatch(output)
+	if len(matches) != 2 {
+		t.Fatalf("no registered task name in installer output: %s", output)
 	}
+	checkTask := func(t *testing.T, mode string, pid int) {
+		t.Helper()
+		script := "$mode = " + powerShellQuote(mode) + "; $expectedTask = " + powerShellQuote(matches[1]) +
+			"; $expectedConfig = [IO.Path]::GetFullPath(" + powerShellQuote(config) + ")" +
+			"; $expectedBinary = [IO.Path]::GetFullPath(" + powerShellQuote(filepath.Join(installDir, "mcpc-luna.exe")) + ")" +
+			"; $actual = @(" + watchTask + `); $registered = Get-ScheduledTask -TaskPath '\' -TaskName $expectedTask -ErrorAction SilentlyContinue
+$trigger = @($registered.Triggers)[0]; $action = @($registered.Actions)[0]
+$details = [ordered]@{expected=$expectedTask; matchingCount=$actual.Count; name=$registered.TaskName; state=[string]$registered.State; trigger=$trigger.CimClass.CimClassName; principal=$registered.Principal.UserId; logon=[string]$registered.Principal.LogonType; level=[string]$registered.Principal.RunLevel; execute=$action.Execute; arguments=$action.Arguments; config=$expectedConfig}
+$diagnostic = $details | ConvertTo-Json -Compress
+if (!$registered -or $actual.Count -ne 1 -or $actual[0].TaskName -ne $expectedTask -or $registered.State -ne 'Running' -or $registered.Principal.RunLevel -ne 'Limited') { throw "Unexpected scheduled task: $diagnostic" }
+if ($action.Arguments -notmatch ' -File "([^"]+)" -Binary "([^"]+)" -Config "([^"]+)"$' -or [IO.Path]::GetFullPath($Matches[1]) -ne "$expectedConfig.watch.ps1" -or [IO.Path]::GetFullPath($Matches[2]) -ne $expectedBinary -or [IO.Path]::GetFullPath($Matches[3]) -ne $expectedConfig) { throw "Incorrect watcher action: $diagnostic" }
+if ($mode -eq 'Boot') {
+    if ($trigger.CimClass.CimClassName -ne 'MSFT_TaskBootTrigger' -or $registered.Principal.LogonType -ne 'S4U') { throw "Incorrect boot trigger: $diagnostic" }
+} elseif ($trigger.CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or $registered.Principal.LogonType -ne 'Interactive') { throw "Incorrect login trigger: $diagnostic" }`
+		if mode == "Boot" {
+			script += fmt.Sprintf("\nif ((Get-Process -Id %d).SessionId -ne 0) { throw \"Expected session 0: $diagnostic\" }", pid)
+		}
+		if out, err := runPS(script); err != nil {
+			t.Fatalf("validate %s task: %v\n%s", mode, err, out)
+		}
+	}
+	checkTask(t, "Logon", 0)
 	first, err := luna.Status(config, oldVersion)
 	if err != nil || !first.Running {
 		t.Fatalf("installed process not running: %+v %v", first, err)
@@ -293,10 +324,7 @@ if (!$script:InstallerRequested) { throw 'Console command did not download the i
 		if !server.broker.Online(enrollment.Luna.ID) {
 			t.Fatal("Boot task did not reconnect")
 		}
-		stateScript := "$t = @(" + watchTask + "); if ($t.Count -ne 1 -or $t[0].Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskBootTrigger' -or $t[0].Principal.LogonType -ne 'S4U' -or $t[0].Principal.RunLevel -ne 'Limited' -or $t[0].State -ne 'Running') { throw 'missing boot task' }; if ((Get-Process -Id " + fmt.Sprint(bootState.PID) + ").SessionId -ne 0) { throw 'Luna was not started in a headless session' }"
-		if out, err := runPS(stateScript); err != nil {
-			t.Fatalf("Boot task: %v\n%s", err, out)
-		}
+		checkTask(t, "Boot", bootState.PID)
 		if out, err := run("", "Logon"); err != nil {
 			t.Fatalf("restore logon: %v\n%s", err, out)
 		}
